@@ -17,6 +17,16 @@ parity with. How versions are assigned: `docs/development.md`, "Versioning and r
 
 ### Changed
 
+- **`matrix_report` and `build_ssn` are much faster, and `build_ssn` no longer needs
+  memory proportional to n².** The network's edges are read straight from the sparse
+  matrix and sorted once, on all cores, instead of being collected through a hash map
+  twice; loading an upper-triangle `.hdf5` file mirrors it in parallel; and `build_ssn`
+  no longer makes dense n × n copies of the matrix, nor builds the edge list when no
+  XGMML is written. On a 10,086-node network with 33.5M edges, `matrix_report` went from
+  45 s to 2.6 s and `build_ssn --html_out` from 9 s to 2.2 s; an 80,000-node network,
+  whose dense copies would have needed about 100 GB, now takes 4 s and 2 GB. The outputs
+  are byte-identical. `transform_matrix --mst` shares the faster tree build, and
+  `split_by_cluster` the clustering that no longer densifies.
 - **`.gz`/`.bgz` outputs are compressed on several cores.** Every tool's compressed
   output, and the GUI's install of a reference FASTA, now compresses its BGZF blocks in
   parallel instead of on the thread writing the records, using the tool's `--cpu`

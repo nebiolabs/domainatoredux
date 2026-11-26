@@ -14,6 +14,8 @@ use std::path::Path;
 
 use hdf5_pure::{AttrValue, File, FileBuilder};
 
+use rayon::prelude::*;
+
 use super::{DataMatrix, Storage};
 
 const MATRIX_FILE_VERSION: &str = "2.0";
@@ -224,7 +226,106 @@ fn add_labels_and_lengths(builder: &mut FileBuilder, m: &DataMatrix, symmetric: 
 
 /// The symmetric matrix whose upper triangle (diagonal included) is the stored CSR
 /// (upstream `mirror_upper_triangle`), canonical: duplicates summed, zeros dropped.
+///
+/// A canonical upper triangle — every row's columns strictly increasing and none below
+/// the diagonal, which is what every writer produces — is mirrored in two flat passes:
+/// count each row's length, then scatter. Rows are scattered in ascending order, so a
+/// row receives its mirrored entries (columns below it) before its own, and comes out
+/// sorted with no per-row sort. Anything else takes [`mirror_upper_triangle_general`].
 fn mirror_upper_triangle(n: usize, values: &[f64], indices: &[i32], indptr: &[i32]) -> Storage {
+    let canonical_upper = (0..n).all(|r| {
+        let row = &indices[super::csr_row(indptr, r)];
+        row.first().is_none_or(|&c| super::csr_index(c) >= r) && row.windows(2).all(|w| w[0] < w[1])
+    });
+    if !canonical_upper {
+        return mirror_upper_triangle_general(n, values, indices, indptr);
+    }
+    let mut lengths = vec![0usize; n];
+    for r in 0..n {
+        for k in super::csr_row(indptr, r) {
+            if values[k] != 0.0 {
+                let c = super::csr_index(indices[k]);
+                lengths[r] += 1;
+                if c > r {
+                    lengths[c] += 1;
+                }
+            }
+        }
+    }
+    let mut out_indptr = Vec::with_capacity(n + 1);
+    out_indptr.push(0i32);
+    let mut total = 0usize;
+    for &len in &lengths {
+        total += len;
+        out_indptr.push(i32::try_from(total).expect("fits the i32 indices"));
+    }
+    let mut out_values = vec![0.0; total];
+    let mut out_indices = vec![0i32; total];
+
+    // The scatter, split by *output* rows: each range fills only its own rows, so the
+    // ranges run in parallel on disjoint slices, and every row comes out the same
+    // whatever the split.
+    let ranges = super::balanced_row_ranges(n, |r| super::csr_index(out_indptr[r]));
+    let mut slices = Vec::with_capacity(ranges.len());
+    let (mut values_rest, mut indices_rest) = (&mut out_values[..], &mut out_indices[..]);
+    for rows in &ranges {
+        let len = super::csr_index(out_indptr[rows.end]) - super::csr_index(out_indptr[rows.start]);
+        let (v, v_rest) = values_rest.split_at_mut(len);
+        let (i, i_rest) = indices_rest.split_at_mut(len);
+        (values_rest, indices_rest) = (v_rest, i_rest);
+        slices.push((rows.clone(), v, i));
+    }
+    slices.into_par_iter().for_each(|(rows, out_v, out_i)| {
+        let base = super::csr_index(out_indptr[rows.start]);
+        let mut next: Vec<usize> = rows
+            .clone()
+            .map(|r| super::csr_index(out_indptr[r]) - base)
+            .collect();
+        // First the mirrored entries: row `c` of this range takes `(r, M[r, c])` from
+        // every row `r < c`, in ascending `r` -- all below `c`'s own columns.
+        for r in 0..rows.end {
+            let from = super::csr_row_seek(indices, indptr, r, rows.start.max(r + 1));
+            let r_index = i32::try_from(r).expect("fits the i32 indices");
+            for k in from..super::csr_index(indptr[r + 1]) {
+                let c = super::csr_index(indices[k]);
+                if c >= rows.end {
+                    break;
+                }
+                if values[k] != 0.0 {
+                    let slot = &mut next[c - rows.start];
+                    out_v[*slot] = values[k];
+                    out_i[*slot] = r_index;
+                    *slot += 1;
+                }
+            }
+        }
+        // Then each row's own entries, the diagonal and above.
+        for r in rows.clone() {
+            for k in super::csr_row(indptr, r) {
+                if values[k] != 0.0 {
+                    let slot = &mut next[r - rows.start];
+                    out_v[*slot] = values[k];
+                    out_i[*slot] = indices[k];
+                    *slot += 1;
+                }
+            }
+        }
+    });
+    Storage::Sparse {
+        values: out_values,
+        indices: out_indices,
+        indptr: out_indptr,
+    }
+}
+
+/// [`mirror_upper_triangle`] for any stored layout: unsorted rows, duplicate cells
+/// (summed) and entries below the diagonal.
+fn mirror_upper_triangle_general(
+    n: usize,
+    values: &[f64],
+    indices: &[i32],
+    indptr: &[i32],
+) -> Storage {
     let mut rows: Vec<Vec<(i32, f64)>> = vec![Vec::new(); n];
     for r in 0..n {
         for k in super::csr_row(indptr, r) {
@@ -393,6 +494,61 @@ pub fn write(path: &str, m: &DataMatrix) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sparse_parts(s: Storage) -> (Vec<u64>, Vec<i32>, Vec<i32>) {
+        match s {
+            Storage::Sparse {
+                values,
+                indices,
+                indptr,
+            } => (
+                values.iter().map(|v| v.to_bits()).collect(),
+                indices,
+                indptr,
+            ),
+            Storage::Dense(_) => panic!("a mirror is sparse"),
+        }
+    }
+
+    /// The flat mirror gives what the per-row one does: stored zeros dropped, NaN kept,
+    /// the diagonal not doubled, and a layout it cannot walk handed to the general one.
+    #[test]
+    fn flat_mirror_matches_the_general_mirror() {
+        let mut state = 12345u64;
+        let mut next = move |m: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % m
+        };
+        let pool = [0.0, -0.0, 1.0, 2.5, -4.0, f64::NAN, 2.5];
+        for round in 0..40 {
+            let n = round % 13;
+            let (mut values, mut indices, mut indptr) = (Vec::new(), Vec::new(), vec![0i32]);
+            for r in 0..n {
+                for c in r..n {
+                    if next(3) == 0 {
+                        values.push(pool[next(pool.len() as u64) as usize]);
+                        indices.push(c as i32);
+                    }
+                }
+                indptr.push(values.len() as i32);
+            }
+            assert_eq!(
+                sparse_parts(mirror_upper_triangle(n, &values, &indices, &indptr)),
+                sparse_parts(mirror_upper_triangle_general(n, &values, &indices, &indptr)),
+                "n={n}"
+            );
+        }
+        // Below the diagonal and duplicated: the general path sums the duplicate.
+        let (values, indices, indptr) =
+            (vec![1.0, 2.0, 3.0, 4.0], vec![1, 1, 0, 2], vec![0, 2, 4, 4]);
+        let (v, i, p) = sparse_parts(mirror_upper_triangle(3, &values, &indices, &indptr));
+        assert_eq!(
+            (v, i, p),
+            sparse_parts(mirror_upper_triangle_general(3, &values, &indices, &indptr))
+        );
+    }
 
     fn scratch(name: &str) -> String {
         let dir = std::env::temp_dir().join(format!("domainator-hdf5-{}", std::process::id()));

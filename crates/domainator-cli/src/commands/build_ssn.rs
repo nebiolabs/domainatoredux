@@ -67,6 +67,8 @@ pub fn run(args: &BuildSsnArgs) -> Result<()> {
             label_by: args.label_by.clone(),
             categorical: args.categorical.clone().unwrap_or_default(),
         }),
+        // Only the XGMML is made of the edge list.
+        skip_edges: args.xgmml_out.is_none(),
     };
     let result = build_ssn(&matrix, &opts)?;
 

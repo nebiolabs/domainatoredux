@@ -7,9 +7,9 @@ use crate::progress::Stages;
 use serde_json::{json, Value};
 
 use crate::matrix::ssn::{
-    component_size_summary_by_threshold, edge_scores_desc, filter_merge_event_rows,
-    format_threshold_value, merge_event_moving_sum, mst_knn_edge_counts_by_threshold,
-    threshold_merge_event_rows, threshold_slider_stops, MaxTree, MergeEvent, MovingSum, SliderStop,
+    component_size_summary_by_threshold, filter_merge_event_rows, format_threshold_value,
+    merge_event_moving_sum, mst_knn_edge_counts_by_threshold, threshold_merge_event_rows,
+    threshold_slider_stops, MaxTree, MergeEvent, MovingSum, SliderStop, SortedEdges,
     DEFAULT_MAX_MERGE_EVENTS, MERGE_IMPACT_MIN_CHILD, MOVING_SUM_GRID_POINTS,
     MOVING_SUM_WINDOW_FRACTION,
 };
@@ -70,13 +70,13 @@ pub const KNN_PROJECTION_MIN_K: usize = 1;
 /// The largest, unless the network has fewer other nodes.
 pub const KNN_PROJECTION_MAX_K: usize = 25;
 
-fn knn_projection(matrix: &DataMatrix, tree: &MaxTree) -> KnnProjection {
+fn knn_projection(edges: &SortedEdges, tree: &MaxTree) -> KnnProjection {
     let max_k = KNN_PROJECTION_MAX_K.min(tree.n_nodes.saturating_sub(1).max(KNN_PROJECTION_MIN_K));
     KnnProjection {
         min_k: KNN_PROJECTION_MIN_K,
         max_k,
         default_k: max_k.min(5),
-        counts: mst_knn_edge_counts_by_threshold(matrix, tree, max_k),
+        counts: mst_knn_edge_counts_by_threshold(edges, tree, max_k),
     }
 }
 
@@ -119,8 +119,10 @@ pub fn matrix_report(
     with_knn_projection: bool,
     stages: &mut Stages,
 ) -> MatrixReport {
+    // One sort serves the statistics, the tree and the kNN projection.
     let since = stages.begin("building edge table");
-    let scores = edge_scores_desc(matrix); // descending
+    let edges = SortedEdges::from_matrix(matrix);
+    let scores: Vec<f64> = edges.scores().collect(); // descending
     let n = scores.len();
     let mean = if n > 0 {
         scores.iter().sum::<f64>() / n as f64
@@ -145,7 +147,7 @@ pub fn matrix_report(
     });
 
     let since = stages.begin("building maximum spanning tree");
-    let tree = MaxTree::from_matrix(matrix);
+    let tree = MaxTree::from_sorted_edges(&edges);
     stages.record("build_max_tree", since, || {
         vec![("n_mst_edges", tree.export_mst_edges().len().to_string())]
     });
@@ -168,7 +170,7 @@ pub fn matrix_report(
     let slider_stops = threshold_slider_stops(&merge_events, Some(&tree), true);
     let knn_projection = with_knn_projection.then(|| {
         let since = stages.begin("building kNN projection threshold counts");
-        let projection = knn_projection(matrix, &tree);
+        let projection = knn_projection(&edges, &tree);
         stages.record("build_mst_knn_counts", since, || {
             vec![
                 ("thresholds", tree.thresholds().len().to_string()),
@@ -177,6 +179,7 @@ pub fn matrix_report(
         });
         projection
     });
+    drop(edges);
 
     MatrixReport {
         n_nodes: tree.n_nodes,

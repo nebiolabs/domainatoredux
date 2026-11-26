@@ -39,6 +39,124 @@ pub(crate) fn csr_row(indptr: &[i32], r: usize) -> std::ops::Range<usize> {
     csr_index(indptr[r])..csr_index(indptr[r + 1])
 }
 
+/// Rows `0..n` cut into contiguous ranges of about equal weight, for splitting a pass
+/// over a CSR matrix across threads. `weight_before(r)` is the total weight of rows
+/// `0..r` (non-decreasing, like an `indptr`). One range per thread would leave the
+/// pool waiting on the slowest, so this aims for a few per thread.
+pub(crate) fn balanced_row_ranges(
+    n: usize,
+    weight_before: impl Fn(usize) -> usize,
+) -> Vec<std::ops::Range<usize>> {
+    let pieces = 4 * rayon::current_num_threads();
+    let total = weight_before(n);
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    for piece in 1..pieces {
+        let target = total / pieces * piece + total % pieces * piece / pieces;
+        // The first row boundary at or past the target.
+        let (mut lo, mut hi) = (start, n);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if weight_before(mid) < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo > start {
+            ranges.push(start..lo);
+            start = lo;
+        }
+    }
+    if start < n {
+        ranges.push(start..n);
+    }
+    ranges
+}
+
+/// Whether every row's columns strictly increase: sorted, no duplicates. `Storage::Sparse`
+/// is documented so, but a loaded file is not checked for it.
+pub(crate) fn csr_rows_sorted(n: usize, indices: &[i32], indptr: &[i32]) -> bool {
+    (0..n).all(|r| indices[csr_row(indptr, r)].windows(2).all(|w| w[0] < w[1]))
+}
+
+/// For each row `hi` in `rows` of a square CSR whose rows are sorted
+/// ([`csr_rows_sorted`]), every pair `(hi, lo)`, `lo < hi`, with at least one side
+/// stored, in ascending `lo`: `f(hi, lo, M[hi, lo], M[lo, hi])`, `None` for a side not
+/// stored. The diagonal is never visited.
+///
+/// `M[lo, hi]` sits in another row, so the range first gathers the stored entries above
+/// the diagonal that fall in its columns — a transpose of just its slice, read with one
+/// binary search per earlier row — and then merges it row by row with the entries below
+/// the diagonal. Every access is sequential, so ranges cut by [`balanced_row_ranges`]
+/// can run on separate threads.
+pub(crate) fn for_each_lower_pair(
+    values: &[f64],
+    indices: &[i32],
+    indptr: &[i32],
+    rows: std::ops::Range<usize>,
+    mut f: impl FnMut(usize, usize, Option<f64>, Option<f64>),
+) {
+    let base = rows.start;
+    // `M[lo, r]` for `lo < r`, `r` in `rows`: each earlier row's stored columns in
+    // `rows`, above that row's diagonal.
+    let upper_window = |lo: usize| {
+        let from = csr_row_seek(indices, indptr, lo, rows.start.max(lo + 1));
+        (from..csr_index(indptr[lo + 1])).take_while(|&k| csr_index(indices[k]) < rows.end)
+    };
+    let mut starts = vec![0usize; rows.len() + 1];
+    for lo in 0..rows.end {
+        for k in upper_window(lo) {
+            starts[csr_index(indices[k]) - base + 1] += 1;
+        }
+    }
+    for i in 0..rows.len() {
+        starts[i + 1] += starts[i];
+    }
+    let mut next = starts.clone();
+    // Filled in ascending `lo`, so each row's run is sorted.
+    let mut upper = vec![(0usize, 0.0f64); starts[rows.len()]];
+    for lo in 0..rows.end {
+        for k in upper_window(lo) {
+            let slot = &mut next[csr_index(indices[k]) - base];
+            upper[*slot] = (lo, values[k]);
+            *slot += 1;
+        }
+    }
+    for hi in rows {
+        let below = csr_row(indptr, hi);
+        let below_end = csr_row_seek(indices, indptr, hi, hi);
+        let mut i = below.start;
+        let above = &upper[starts[hi - base]..starts[hi - base + 1]];
+        let mut j = 0;
+        while i < below_end || j < above.len() {
+            let li = if i < below_end {
+                csr_index(indices[i])
+            } else {
+                usize::MAX
+            };
+            let uj = above.get(j).map_or(usize::MAX, |e| e.0);
+            if li == uj {
+                f(hi, li, Some(values[i]), Some(above[j].1));
+                i += 1;
+                j += 1;
+            } else if li < uj {
+                f(hi, li, Some(values[i]), None);
+                i += 1;
+            } else {
+                f(hi, uj, None, Some(above[j].1));
+                j += 1;
+            }
+        }
+    }
+}
+
+/// The first position in CSR row `r` whose column is at least `col` (rows sorted).
+pub(crate) fn csr_row_seek(indices: &[i32], indptr: &[i32], r: usize, col: usize) -> usize {
+    let row = csr_row(indptr, r);
+    row.start + indices[row].partition_point(|&c| csr_index(c) < col)
+}
+
 /// Check that CSR arrays describe an `nrows x ncols` matrix: `indptr` has `nrows + 1`
 /// entries, starts at 0, never decreases and ends at the entry count, and every
 /// column index is in `0..ncols`. A file breaking any of these would otherwise fail

@@ -14,7 +14,10 @@
 
 use std::collections::HashMap;
 
-use super::{csr_index, csr_row, DataMatrix, Storage};
+use super::{
+    balanced_row_ranges, csr_index, csr_row, csr_rows_sorted, for_each_lower_pair, DataMatrix,
+    Storage,
+};
 
 pub const MERGE_IMPACT_MIN_CHILD: &str = "min_child";
 pub const MERGE_IMPACT_PRODUCT: &str = "product";
@@ -99,7 +102,7 @@ fn threshold_key(threshold: f64) -> u64 {
 /// Visit every **stored** non-diagonal entry `(row, col, value)`, zeros included.
 ///
 /// Zeros are deliberately not filtered here: the symmetric max has to see them (see
-/// [`symmetric_edges_desc`]). Only the sparse path uses this — dense iterates directly.
+/// [`sparse_pairs_by_map`]). Only the sparse path uses this — dense iterates directly.
 fn for_each_offdiag(m: &DataMatrix, mut f: impl FnMut(usize, usize, f64)) {
     match &m.storage {
         Storage::Dense(d) => {
@@ -129,9 +132,8 @@ fn for_each_offdiag(m: &DataMatrix, mut f: impl FnMut(usize, usize, f64)) {
     }
 }
 
-/// Canonical lower-triangular undirected edges as `(score, hi, lo)` with `hi > lo`,
-/// sorted **score descending, ties by hi descending then lo descending** — the dense
-/// fast-path ordering (a stable ascending sort followed by a reverse).
+/// Every stored pair's symmetric score as `(score, hi, lo)` with `hi > lo`, **unsorted** —
+/// the general sparse rule, by way of a map over all stored entries.
 ///
 /// The symmetric score is `max(M[i,j], M[j,i])` where an entry that is *absent*
 /// (sparse) counts as `0.0`, and only then are zero-scoring edges dropped. Taking the
@@ -139,56 +141,219 @@ fn for_each_offdiag(m: &DataMatrix, mut f: impl FnMut(usize, usize, f64)) {
 /// it, whereas skipping the zero slot up front would keep `-3.0`. That difference
 /// decides `min_score`, which decides whether the synthetic `threshold = 0` row exists
 /// — so it shifts the row count of every threshold table.
-fn symmetric_edges_desc(m: &DataMatrix) -> Vec<(f64, usize, usize)> {
-    let n = m.nrows();
-    let nc = m.ncols();
-    let mut edges: Vec<(f64, usize, usize)> = Vec::new();
+///
+/// This is the fallback for a CSR whose rows are not canonical (unsorted or duplicate
+/// columns), which [`csr_symmetric_keys`] cannot walk, and the oracle its tests check it
+/// against.
+fn sparse_pairs_by_map(m: &DataMatrix) -> Vec<(f64, usize, usize)> {
+    // Fold in an implicit 0.0 for any pair stored on only one side, matching
+    // scipy's `data.maximum(data.T)`.
+    let mut sym: HashMap<(usize, usize), (f64, u8)> = HashMap::new();
+    for_each_offdiag(m, |r, c, v| {
+        let key = if r > c { (r, c) } else { (c, r) };
+        let e = sym.entry(key).or_insert((f64::NEG_INFINITY, 0));
+        if v > e.0 {
+            e.0 = v;
+        }
+        e.1 += 1;
+    });
+    sym.into_iter()
+        .filter_map(|((hi, lo), (best, seen))| {
+            let score = if seen < 2 && 0.0 > best { 0.0 } else { best };
+            (score != 0.0).then_some((score, hi, lo))
+        })
+        .collect()
+}
 
-    match &m.storage {
-        Storage::Dense(d) => {
-            // Every slot is stored, so the pair max needs no implicit zero.
-            for hi in 1..n {
-                for lo in 0..hi {
-                    let a = d[hi * nc + lo];
-                    let b = d[lo * nc + hi];
-                    let score = if a > b { a } else { b };
-                    if score != 0.0 {
-                        edges.push((score, hi, lo));
+/// The symmetric score of a pair stored as `value` on one side and `other` (if stored)
+/// on the other: exactly the fold of [`sparse_pairs_by_map`] — `>` from `-inf`, so a NaN
+/// never wins, and an implicit `0.0` when only one side is stored.
+fn sparse_pair_score(value: f64, other: Option<f64>) -> f64 {
+    let mut best = f64::NEG_INFINITY;
+    if value > best {
+        best = value;
+    }
+    match other {
+        Some(o) => {
+            if o > best {
+                best = o;
+            }
+            best
+        }
+        None if 0.0 > best => 0.0,
+        None => best,
+    }
+}
+
+/// `score`'s position in `f64::total_cmp` order, inverted, so that ascending keys are
+/// descending scores. `total_cmp`'s order is the bits with every bit of a negative
+/// flipped and the sign bit of a positive flipped, compared unsigned; that map is a
+/// bijection, so [`score_from_desc_key`] undoes it exactly.
+fn desc_key(score: f64) -> u64 {
+    let bits = score.to_bits();
+    let ascending = if bits >> 63 == 1 {
+        !bits
+    } else {
+        bits ^ (1 << 63)
+    };
+    !ascending
+}
+
+/// The inverse of [`desc_key`].
+fn score_from_desc_key(key: u64) -> f64 {
+    let ascending = !key;
+    // A set top bit here was a clear sign bit before.
+    f64::from_bits(if ascending >> 63 == 1 {
+        ascending ^ (1 << 63)
+    } else {
+        !ascending
+    })
+}
+
+/// One edge as a key whose ascending order is the edge order: score descending, then
+/// `hi` descending, then `lo` descending.
+fn pack_edge(score: f64, hi: usize, lo: usize) -> u128 {
+    let index =
+        |i: usize| !(u32::try_from(i).expect("node indices fit in u32") as u128) & 0xFFFF_FFFF;
+    ((desc_key(score) as u128) << 64) | (index(hi) << 32) | index(lo)
+}
+
+/// The inverse of [`pack_edge`].
+fn unpack_edge(key: u128) -> (f64, usize, usize) {
+    (
+        score_from_desc_key((key >> 64) as u64),
+        !((key >> 32) as u32) as usize,
+        !(key as u32) as usize,
+    )
+}
+
+/// The packed symmetric edges of a CSR whose rows are sorted, or `None` when they are
+/// not. Unsorted. Each pair is scored by [`sparse_pair_score`], so this is exactly
+/// [`sparse_pairs_by_map`], reading every stored pair once through
+/// [`for_each_lower_pair`], over row ranges in parallel.
+fn csr_symmetric_keys(
+    n: usize,
+    values: &[f64],
+    indices: &[i32],
+    indptr: &[i32],
+) -> Option<Vec<u128>> {
+    use rayon::prelude::*;
+
+    if !csr_rows_sorted(n, indices, indptr) {
+        return None;
+    }
+    let pieces: Vec<Vec<u128>> = balanced_row_ranges(n, |r| csr_index(indptr[r]))
+        .into_par_iter()
+        .map(|rows| {
+            let mut keys = Vec::new();
+            for_each_lower_pair(values, indices, indptr, rows, |hi, lo, below, above| {
+                let score = match (below, above) {
+                    (Some(v), other) => sparse_pair_score(v, other),
+                    (None, Some(v)) => sparse_pair_score(v, None),
+                    (None, None) => unreachable!("a visited pair has a stored side"),
+                };
+                if score != 0.0 {
+                    keys.push(pack_edge(score, hi, lo));
+                }
+            });
+            keys
+        })
+        .collect();
+    // Moved piece by piece, each freed once copied, so the keys are not held twice.
+    let mut keys = Vec::with_capacity(pieces.iter().map(Vec::len).sum());
+    for piece in pieces {
+        keys.extend(piece);
+    }
+    Some(keys)
+}
+
+/// A matrix's undirected edges, sorted once: canonical lower-triangular `(score, hi, lo)`
+/// with `hi > lo`, **score descending, ties by hi descending then lo descending** —
+/// upstream's dense fast-path ordering (a stable ascending sort followed by a reverse).
+///
+/// The scores are the pair maxima of `sparse_pairs_by_map`'s rule (a dense matrix
+/// stores every slot, so it needs no implicit zero), with zero-scoring pairs dropped.
+///
+/// Each edge is one `u128` key (`pack_edge`). Every `(hi, lo)` pair occurs once, so
+/// the key is unique and an unstable (parallel) sort of the keys is exactly the stable
+/// order, on any number of threads. `matrix_report` builds this once and reads its
+/// statistics, its tree and its kNN projection off the same sort.
+pub struct SortedEdges {
+    n_nodes: usize,
+    keys: Vec<u128>,
+}
+
+impl SortedEdges {
+    pub fn from_matrix(m: &DataMatrix) -> SortedEdges {
+        use rayon::slice::ParallelSliceMut;
+
+        let n = m.nrows();
+        let nc = m.ncols();
+        let mut keys = match &m.storage {
+            Storage::Dense(d) => {
+                let mut keys = Vec::new();
+                for hi in 1..n {
+                    for lo in 0..hi {
+                        let a = d[hi * nc + lo];
+                        let b = d[lo * nc + hi];
+                        let score = if a > b { a } else { b };
+                        if score != 0.0 {
+                            keys.push(pack_edge(score, hi, lo));
+                        }
                     }
                 }
+                keys
             }
-        }
-        Storage::Sparse { .. } => {
-            // Fold in an implicit 0.0 for any pair stored on only one side, matching
-            // scipy's `data.maximum(data.T)`.
-            let mut sym: HashMap<(usize, usize), (f64, u8)> = HashMap::new();
-            for_each_offdiag(m, |r, c, v| {
-                let key = if r > c { (r, c) } else { (c, r) };
-                let e = sym.entry(key).or_insert((f64::NEG_INFINITY, 0));
-                if v > e.0 {
-                    e.0 = v;
-                }
-                e.1 += 1;
-            });
-            for ((hi, lo), (best, seen)) in sym {
-                let score = if seen < 2 && 0.0 > best { 0.0 } else { best };
-                if score != 0.0 {
-                    edges.push((score, hi, lo));
-                }
-            }
-        }
+            Storage::Sparse {
+                values,
+                indices,
+                indptr,
+            } => csr_symmetric_keys(n, values, indices, indptr).unwrap_or_else(|| {
+                sparse_pairs_by_map(m)
+                    .into_iter()
+                    .map(|(score, hi, lo)| pack_edge(score, hi, lo))
+                    .collect()
+            }),
+        };
+        keys.par_sort_unstable();
+        SortedEdges { n_nodes: n, keys }
     }
 
-    edges.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
-    edges
+    pub fn n_nodes(&self) -> usize {
+        self.n_nodes
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// `(score, hi, lo)` in edge order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (f64, usize, usize)> + '_ {
+        self.keys.iter().map(|&k| unpack_edge(k))
+    }
+
+    /// The scores alone, descending.
+    pub fn scores(&self) -> impl ExactSizeIterator<Item = f64> + '_ {
+        self.keys
+            .iter()
+            .map(|&k| score_from_desc_key((k >> 64) as u64))
+    }
 }
 
 impl MaxTree {
     /// Build the maximum spanning forest from a square symmetric-scored matrix.
     /// Zero-weight edges are dropped (`skip_zeros`), matching the SSN tools' default.
     pub fn from_matrix(m: &DataMatrix) -> MaxTree {
-        let n = m.nrows();
-        let edges = symmetric_edges_desc(m);
+        MaxTree::from_sorted_edges(&SortedEdges::from_matrix(m))
+    }
+
+    /// Build the maximum spanning forest over edges already sorted.
+    pub fn from_sorted_edges(edges: &SortedEdges) -> MaxTree {
+        let n = edges.n_nodes();
 
         let mut uf = super::mst_knn::UnionFind::new(n);
         let mut mst_edges: Vec<MstEdge> = Vec::new();
@@ -199,7 +364,8 @@ impl MaxTree {
         let mut group_score = f64::NAN;
         let mut group_edges_above: u64 = 0;
         let mut group_mst_above: u64 = 0;
-        for (edge_i, &(score, hi, lo)) in edges.iter().enumerate() {
+        let mut min_score = 0.0;
+        for (edge_i, (score, hi, lo)) in edges.iter().enumerate() {
             if score != group_score {
                 group_score = score;
                 group_edges_above = edge_i as u64;
@@ -214,13 +380,14 @@ impl MaxTree {
                     mst_edges_above: group_mst_above,
                 });
             }
+            min_score = score;
         }
 
         let mut tree = MaxTree {
             n_nodes: n,
             edges: mst_edges,
             n_edges: edges.len(),
-            min_score: edges.last().map(|e| e.0).unwrap_or(0.0),
+            min_score,
             thresholds: Vec::new(),
             edges_above_threshold: Vec::new(),
             mst_edges_above_threshold: Vec::new(),
@@ -375,14 +542,11 @@ impl MaxTree {
 /// the `edge_table.score` array used by `matrix_report` for its summary stats and
 /// histogram.
 pub fn edge_scores_desc(m: &DataMatrix) -> Vec<f64> {
-    symmetric_edges_desc(m)
-        .into_iter()
-        .map(|(s, _, _)| s)
-        .collect()
+    SortedEdges::from_matrix(m).scores().collect()
 }
 
 /// How many edges `build_ssn --threshold T --mst --knn k` keeps, for every threshold row
-/// `T` of `tree` (built from `m`) and every `k` in `1..=max_k`: `counts[row][k - 1]`.
+/// `T` of `tree` (built from `edges`) and every `k` in `1..=max_k`: `counts[row][k - 1]`.
 /// Mirrors `ssn_edges.mst_knn_edge_counts_by_threshold`.
 ///
 /// A cut keeps the MST edges scoring strictly above `T` and, of the rest, each edge that
@@ -390,12 +554,12 @@ pub fn edge_scores_desc(m: &DataMatrix) -> Vec<f64> {
 /// (higher score first, then the lower node index, as [`mst_knn_edge_list`] ranks them).
 /// So an edge outside the MST counts from the best rank either node gives it.
 pub fn mst_knn_edge_counts_by_threshold(
-    m: &DataMatrix,
+    edges: &SortedEdges,
     tree: &MaxTree,
     max_k: usize,
 ) -> Vec<Vec<u64>> {
     let mut neighbors: Vec<Vec<(f64, usize)>> = vec![Vec::new(); tree.n_nodes];
-    for (score, hi, lo) in symmetric_edges_desc(m) {
+    for (score, hi, lo) in edges.iter() {
         neighbors[hi].push((score, lo));
         neighbors[lo].push((score, hi));
     }
@@ -1208,7 +1372,7 @@ mod tests {
         );
         let tree = MaxTree::from_matrix(&m);
         let max_k = 4;
-        let counts = mst_knn_edge_counts_by_threshold(&m, &tree, max_k);
+        let counts = mst_knn_edge_counts_by_threshold(&SortedEdges::from_matrix(&m), &tree, max_k);
         assert_eq!(counts.len(), tree.thresholds().len());
         for (row, &threshold) in tree.thresholds().iter().enumerate() {
             for k in 1..=max_k {
@@ -1755,5 +1919,243 @@ mod tests {
         let h = build_mst_component_hierarchy(&tree);
         assert_eq!(h.roots, vec![0]);
         assert_eq!(h.leaf_order, vec![0]);
+    }
+
+    /// The edge order before `SortedEdges`: a stable sort on the tuple, as upstream
+    /// orders it. Dense pairs take `if a > b { a } else { b }`; sparse ones the map's rule.
+    fn reference_edges(m: &DataMatrix) -> Vec<(f64, usize, usize)> {
+        let mut edges = match &m.storage {
+            Storage::Dense(d) => {
+                let n = m.nrows();
+                let mut edges = Vec::new();
+                for hi in 1..n {
+                    for lo in 0..hi {
+                        let (a, b) = (d[hi * n + lo], d[lo * n + hi]);
+                        let score = if a > b { a } else { b };
+                        if score != 0.0 {
+                            edges.push((score, hi, lo));
+                        }
+                    }
+                }
+                edges
+            }
+            Storage::Sparse { .. } => sparse_pairs_by_map(m),
+        };
+        edges.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+        edges
+    }
+
+    fn bits(edges: impl Iterator<Item = (f64, usize, usize)>) -> Vec<(u64, usize, usize)> {
+        edges.map(|(s, hi, lo)| (s.to_bits(), hi, lo)).collect()
+    }
+
+    /// A deterministic generator (no `rand` dependency): 64-bit LCG, high bits out.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// Scores from a small pool, so ties are heavy; negatives, NaN and the infinities
+    /// are in it, and `0.0` stands for "not stored".
+    const POOL: [f64; 10] = [
+        1.0,
+        2.0,
+        2.0,
+        5.5,
+        -3.0,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        7.25,
+        1e-300,
+    ];
+
+    /// A random `n x n` matrix as row-major cells: symmetric pairs, one-sided entries
+    /// and asymmetric pairs mixed.
+    fn random_cells(rng: &mut Lcg, n: usize) -> Vec<f64> {
+        let mut d = vec![0.0; n * n];
+        for hi in 1..n {
+            for lo in 0..hi {
+                let v = POOL[rng.below(POOL.len() as u64) as usize];
+                match rng.below(6) {
+                    0 | 1 => {}
+                    2 => {
+                        d[hi * n + lo] = v;
+                        d[lo * n + hi] = v;
+                    }
+                    3 => d[hi * n + lo] = v,
+                    4 => d[lo * n + hi] = v,
+                    _ => {
+                        d[hi * n + lo] = v;
+                        d[lo * n + hi] = POOL[rng.below(POOL.len() as u64) as usize];
+                    }
+                }
+            }
+        }
+        // A few stored diagonal entries, which never make an edge.
+        for i in (0..n).step_by(3) {
+            d[i * n + i] = 9.0;
+        }
+        d
+    }
+
+    fn matrix(n: usize, storage: Storage) -> DataMatrix {
+        let labels: Vec<String> = (0..n).map(|i| format!("n{i}")).collect();
+        DataMatrix {
+            rows: labels.clone(),
+            cols: labels,
+            row_lengths: None,
+            col_lengths: None,
+            data_type: "score".into(),
+            storage,
+        }
+    }
+
+    /// Canonical CSR of the non-zero cells, plus whatever the caller does to each row.
+    fn csr(n: usize, d: &[f64], mut row_fixup: impl FnMut(&mut Vec<(i32, f64)>)) -> Storage {
+        let (mut values, mut indices, mut indptr) = (Vec::new(), Vec::new(), vec![0i32]);
+        for r in 0..n {
+            let mut row: Vec<(i32, f64)> = (0..n)
+                .filter(|&c| d[r * n + c] != 0.0)
+                .map(|c| (c as i32, d[r * n + c]))
+                .collect();
+            row_fixup(&mut row);
+            for (c, v) in row {
+                indices.push(c);
+                values.push(v);
+            }
+            indptr.push(values.len() as i32);
+        }
+        Storage::Sparse {
+            values,
+            indices,
+            indptr,
+        }
+    }
+
+    #[test]
+    fn sorted_edges_match_the_stable_tuple_sort() {
+        let mut rng = Lcg(42);
+        for round in 0..60 {
+            let n = 1 + (round % 23);
+            let d = random_cells(&mut rng, n);
+            for m in [
+                matrix(n, Storage::Dense(d.clone())),
+                matrix(n, csr(n, &d, |_| {})),
+            ] {
+                let reference = reference_edges(&m);
+                let sorted = SortedEdges::from_matrix(&m);
+                assert_eq!(
+                    bits(sorted.iter()),
+                    bits(reference.iter().copied()),
+                    "n={n}"
+                );
+                assert_eq!(
+                    sorted.scores().map(f64::to_bits).collect::<Vec<_>>(),
+                    reference.iter().map(|e| e.0.to_bits()).collect::<Vec<_>>()
+                );
+                let tree = MaxTree::from_matrix(&m);
+                assert_eq!(tree.n_edges(), reference.len());
+                let mut uf = super::super::mst_knn::UnionFind::new(n);
+                let expected: Vec<(usize, usize, u64)> = reference
+                    .iter()
+                    .filter(|&&(_, hi, lo)| uf.union(hi, lo))
+                    .map(|&(s, hi, lo)| (hi, lo, s.to_bits()))
+                    .collect();
+                let got: Vec<(usize, usize, u64)> = tree
+                    .export_mst_edges()
+                    .into_iter()
+                    .map(|(i, j, w)| (i, j, w.to_bits()))
+                    .collect();
+                assert_eq!(got, expected);
+            }
+        }
+    }
+
+    /// The direct CSR walk only takes canonical rows; anything else goes through the
+    /// map, as every sparse matrix did before.
+    #[test]
+    fn a_non_canonical_csr_falls_back_to_the_map() {
+        let mut rng = Lcg(7);
+        for round in 0..20 {
+            let n = 3 + round % 9;
+            let d = random_cells(&mut rng, n);
+            let canonical = matrix(n, csr(n, &d, |_| {}));
+            // Reversed rows, and a duplicated cell (the map max-merges it).
+            let shuffled = matrix(
+                n,
+                csr(n, &d, |row| {
+                    row.reverse();
+                    if let Some(&(c, v)) = row.first() {
+                        row.push((c, v));
+                    }
+                }),
+            );
+            if let Storage::Sparse {
+                values,
+                indices,
+                indptr,
+            } = &shuffled.storage
+            {
+                if indices.len() > 1 {
+                    assert!(csr_symmetric_keys(n, values, indices, indptr).is_none());
+                }
+            }
+            // A duplicate counts as a second stored side in the map's rule, so the
+            // oracle is the old algorithm on the same arrays.
+            assert_eq!(
+                bits(SortedEdges::from_matrix(&shuffled).iter()),
+                bits(reference_edges(&shuffled).into_iter())
+            );
+            let reversed = matrix(n, csr(n, &d, |row| row.reverse()));
+            assert_eq!(
+                bits(SortedEdges::from_matrix(&reversed).iter()),
+                bits(SortedEdges::from_matrix(&canonical).iter())
+            );
+        }
+    }
+
+    #[test]
+    fn edge_keys_order_like_total_cmp_and_round_trip() {
+        let scores = [
+            f64::NEG_INFINITY,
+            f64::MIN,
+            -1.5,
+            -f64::MIN_POSITIVE,
+            -5e-324,
+            -0.0,
+            0.0,
+            5e-324,
+            f64::MIN_POSITIVE,
+            1.0,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NAN,
+            -f64::NAN,
+        ];
+        for &a in &scores {
+            assert_eq!(score_from_desc_key(desc_key(a)).to_bits(), a.to_bits());
+            for &b in &scores {
+                assert_eq!(desc_key(a).cmp(&desc_key(b)), b.total_cmp(&a), "{a} vs {b}");
+            }
+        }
+        let max = u32::MAX as usize;
+        for &(s, hi, lo) in &[(2.0, 1, 0), (-0.0, max, max - 1), (f64::NAN, 7, 3)] {
+            let (s2, hi2, lo2) = unpack_edge(pack_edge(s, hi, lo));
+            assert_eq!((s2.to_bits(), hi2, lo2), (f64::to_bits(s), hi, lo));
+        }
+        // Ties fall back to hi descending, then lo descending.
+        assert!(pack_edge(1.0, 5, 2) < pack_edge(1.0, 4, 3));
+        assert!(pack_edge(1.0, 5, 3) < pack_edge(1.0, 5, 2));
+        assert!(pack_edge(2.0, 0, 0) < pack_edge(1.0, 9, 8));
     }
 }

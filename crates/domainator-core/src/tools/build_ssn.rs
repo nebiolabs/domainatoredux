@@ -13,7 +13,10 @@ use serde_json::Value;
 use crate::matrix::cytoscape::{Cell, ColType, NodeTable};
 use crate::matrix::mst_knn::check_sparsify_data_type;
 use crate::matrix::ssn::{mst_knn_edge_list, MaxTree, MERGE_IMPACT_MIN_CHILD};
-use crate::matrix::{require_similarity, DataMatrix, Storage};
+use crate::matrix::{
+    balanced_row_ranges, csr_index, csr_rows_sorted, for_each_lower_pair, require_similarity,
+    DataMatrix, Storage,
+};
 use crate::tools::node_table::{read_node_table, resolve_colors, ColorOptions, LeadingColumn};
 use crate::tools::ssn_bundle::ssn_view;
 use crate::tools::viewer_bundle::{viewer_bundle, viewer_colors, viewer_defaults, ViewerDefaults};
@@ -75,6 +78,10 @@ pub struct BuildSsnOptions {
     pub palette_offset: usize,
     /// Build the viewer bundle too (`--html_out`/`--dvb_out`).
     pub viewer: Option<ViewerOptions>,
+    /// Leave [`BuildSsnResult::edges`] (and `edge_mst`) empty, for a run that writes no
+    /// network file. Ignored where clustering reads the edge list (`--knn` without
+    /// `--mst`).
+    pub skip_edges: bool,
 }
 
 /// The assembled network, ready for the CLI to write (XGMML / cluster TSV /
@@ -203,8 +210,52 @@ fn cluster_from_tree(tree: &MaxTree, lb: f64) -> Vec<i64> {
     size_ranked_labels(tree.n_nodes, &roots)
 }
 
+/// Visit every pair `(hi, lo)`, `hi > lo`, with at least one side stored in a sparse
+/// matrix, in the dense scan's order (`hi` ascending, then `lo` ascending), as
+/// `(hi, lo, M[hi, lo], M[lo, hi])` with an unstored side read as `0.0` — what the dense
+/// copy would hold. Returns `false`, having visited nothing, when the matrix is dense or
+/// a row's columns are not strictly increasing.
+///
+/// Every pair *not* visited reads `(0.0, 0.0)`, so a caller whose rule rejects that pair
+/// (any `lb >= 0` cut) gets exactly the dense scan without the `n x n` copy.
+fn for_each_stored_pair(m: &DataMatrix, mut f: impl FnMut(usize, usize, f64, f64)) -> bool {
+    let Storage::Sparse {
+        values,
+        indices,
+        indptr,
+    } = &m.storage
+    else {
+        return false;
+    };
+    let n = m.nrows();
+    if !csr_rows_sorted(n, indices, indptr) {
+        return false;
+    }
+    // In ascending ranges, so in the dense scan's order; a range at a time keeps the
+    // transposed slice small.
+    for rows in balanced_row_ranges(n, |r| csr_index(indptr[r])) {
+        for_each_lower_pair(values, indices, indptr, rows, |hi, lo, below, above| {
+            f(hi, lo, below.unwrap_or(0.0), above.unwrap_or(0.0));
+        });
+    }
+    true
+}
+
 pub(crate) fn cluster_from_graph(m: &DataMatrix, lb: f64) -> Vec<i64> {
     let n = m.nrows();
+    // Component labels depend only on which nodes are joined (they are ranked by size,
+    // ties by first node), so the union order does not matter.
+    if lb >= 0.0 {
+        let mut uf = Uf::new(n);
+        if for_each_stored_pair(m, |hi, lo, a, b| {
+            if a > lb || b > lb {
+                uf.union(hi, lo);
+            }
+        }) {
+            let roots: Vec<usize> = (0..n).map(|i| uf.find(i)).collect();
+            return size_ranked_labels(n, &roots);
+        }
+    }
     let d = m.densify();
     let mut uf = Uf::new(n);
     for r in 1..n {
@@ -234,8 +285,24 @@ fn cluster_from_edges(n: usize, edges: &[(usize, usize, f64)]) -> Vec<i64> {
 /// oriented so the source has the lexicographically smaller name.
 fn default_edges(m: &DataMatrix, lb: f64) -> Vec<(usize, usize, f64)> {
     let n = m.nrows();
-    let d = m.densify();
     let mut edges = Vec::new();
+    // With a cut at 0 or above, an unstored pair scores 0 and is never an edge.
+    if lb >= 0.0
+        && for_each_stored_pair(m, |r, c, a, b| {
+            let score = a.max(b);
+            if score <= lb {
+                return;
+            }
+            let (mut s, mut t) = (r, c);
+            if m.rows[t] < m.rows[s] {
+                std::mem::swap(&mut s, &mut t);
+            }
+            edges.push((s, t, score));
+        })
+    {
+        return edges;
+    }
+    let d = m.densify();
     for r in 1..n {
         for c in 0..r {
             let score = d[r * n + c].max(d[c * n + r]);
@@ -264,7 +331,15 @@ fn orient_by_name(m: &DataMatrix, a: usize, b: usize) -> (usize, usize) {
 pub fn build_ssn(matrix: &DataMatrix, opts: &BuildSsnOptions) -> io::Result<BuildSsnResult> {
     let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidInput, msg);
     check_sparsify_data_type(&matrix.data_type, opts.mst, opts.knn).map_err(invalid)?;
-    let matrix = subset_matrix(matrix, &opts.subset_labels);
+    // Only a subset is copied: the full matrix is read where it is, sparse or not.
+    let subset;
+    let matrix: &DataMatrix = match &opts.subset_labels {
+        None => matrix,
+        Some(_) => {
+            subset = subset_matrix(matrix, &opts.subset_labels);
+            &subset
+        }
+    };
     if !matrix.symmetric_labels() {
         return Err(invalid(
             "Input does not have symmetric axis labels. Can only build an SSN from a symmetric matrix."
@@ -279,30 +354,33 @@ pub fn build_ssn(matrix: &DataMatrix, opts: &BuildSsnOptions) -> io::Result<Buil
     // `--mark_mst` only annotates edges, so it keeps the graph-derived clustering. The
     // viewer's network is the spanning tree.
     let tree =
-        (use_mst || opts.mark_mst || opts.viewer.is_some()).then(|| MaxTree::from_matrix(&matrix));
+        (use_mst || opts.mark_mst || opts.viewer.is_some()).then(|| MaxTree::from_matrix(matrix));
 
     // Edges per mode.
-    let edges: Vec<(usize, usize, f64)> = if use_mst && knn_k.is_none() {
+    let edges_needed = !opts.skip_edges || (opts.cluster && !use_mst && knn_k.is_some());
+    let edges: Vec<(usize, usize, f64)> = if !edges_needed {
+        Vec::new()
+    } else if use_mst && knn_k.is_none() {
         let t = tree.as_ref().unwrap();
         let mut out = Vec::new();
         for e in &t.edges {
             if e.weight <= opts.threshold {
                 break;
             }
-            let (s, tt) = orient_by_name(&matrix, e.i, e.j);
+            let (s, tt) = orient_by_name(matrix, e.i, e.j);
             out.push((s, tt, e.weight));
         }
         out
     } else if let Some(k) = knn_k {
-        mst_knn_edge_list(&matrix, k, opts.threshold, use_mst)
+        mst_knn_edge_list(matrix, k, opts.threshold, use_mst)
             .into_iter()
             .map(|(a, b, s)| {
-                let (x, y) = orient_by_name(&matrix, a, b);
+                let (x, y) = orient_by_name(matrix, a, b);
                 (x, y, s)
             })
             .collect()
     } else {
-        default_edges(&matrix, opts.threshold)
+        default_edges(matrix, opts.threshold)
     };
 
     // `--mark_mst`: which edges are in the spanning tree (above the threshold).
@@ -329,7 +407,7 @@ pub fn build_ssn(matrix: &DataMatrix, opts: &BuildSsnOptions) -> io::Result<Buil
         } else {
             match &tree {
                 Some(t) if use_mst => cluster_from_tree(t, opts.threshold),
-                _ => cluster_from_graph(&matrix, opts.threshold),
+                _ => cluster_from_graph(matrix, opts.threshold),
             }
         })
     } else {
@@ -401,4 +479,149 @@ pub fn build_ssn(matrix: &DataMatrix, opts: &BuildSsnOptions) -> io::Result<Buil
         cluster_labels,
         bundle,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn matrix(n: usize, storage: Storage) -> DataMatrix {
+        // Names out of index order (a permutation while `n` is coprime to 7), so
+        // orienting an edge by name is exercised.
+        let labels: Vec<String> = (0..n).map(|i| format!("s{}", (i * 7) % n)).collect();
+        DataMatrix {
+            rows: labels.clone(),
+            cols: labels,
+            row_lengths: None,
+            col_lengths: None,
+            data_type: "score".into(),
+            storage,
+        }
+    }
+
+    /// Row-major cells with tied, one-sided, asymmetric and negative pairs.
+    fn cells(seed: u64, n: usize) -> Vec<f64> {
+        let mut state = seed;
+        let mut next = move |m: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % m
+        };
+        let pool = [1.0, 2.0, 2.0, 3.5, -2.0, 0.5];
+        let mut d = vec![0.0; n * n];
+        for hi in 1..n {
+            for lo in 0..hi {
+                let v = pool[next(pool.len() as u64) as usize];
+                match next(5) {
+                    0 => {}
+                    1 => {
+                        d[hi * n + lo] = v;
+                        d[lo * n + hi] = v;
+                    }
+                    2 => d[hi * n + lo] = v,
+                    3 => d[lo * n + hi] = v,
+                    _ => {
+                        d[hi * n + lo] = v;
+                        d[lo * n + hi] = pool[next(pool.len() as u64) as usize];
+                    }
+                }
+            }
+        }
+        d
+    }
+
+    fn sparse(n: usize, d: &[f64]) -> Storage {
+        let (mut values, mut indices, mut indptr) = (Vec::new(), Vec::new(), vec![0i32]);
+        for r in 0..n {
+            for c in 0..n {
+                if d[r * n + c] != 0.0 {
+                    values.push(d[r * n + c]);
+                    indices.push(c as i32);
+                }
+            }
+            indptr.push(values.len() as i32);
+        }
+        Storage::Sparse {
+            values,
+            indices,
+            indptr,
+        }
+    }
+
+    type Outcome = (
+        Vec<(usize, usize, u64)>,
+        Option<Vec<bool>>,
+        Option<Vec<i64>>,
+        Option<Value>,
+    );
+
+    fn outcome(m: &DataMatrix, opts: &BuildSsnOptions) -> Outcome {
+        let r = build_ssn(m, opts).unwrap();
+        (
+            r.edges
+                .iter()
+                .map(|&(a, b, s)| (a, b, s.to_bits()))
+                .collect(),
+            r.edge_mst,
+            r.cluster_labels,
+            r.bundle,
+        )
+    }
+
+    /// A sparse matrix is read in place, never densified, and gives the network its
+    /// dense copy gives, in the same edge order, for cuts above, at and below zero.
+    #[test]
+    fn sparse_and_dense_inputs_build_the_same_network() {
+        for (seed, n) in [(1, 1), (2, 2), (3, 8), (4, 16), (5, 31)] {
+            let d = cells(seed, n);
+            let dense = matrix(n, Storage::Dense(d.clone()));
+            let csr = matrix(n, sparse(n, &d));
+            for threshold in [0.0, 1.5, -1.0] {
+                for (mst, mark_mst, viewer) in [
+                    (false, false, false),
+                    (true, false, false),
+                    (false, true, true),
+                ] {
+                    let opts = BuildSsnOptions {
+                        threshold,
+                        cluster: true,
+                        mst,
+                        mark_mst,
+                        viewer: viewer.then(ViewerOptions::default),
+                        ..BuildSsnOptions::default()
+                    };
+                    assert_eq!(
+                        outcome(&csr, &opts),
+                        outcome(&dense, &opts),
+                        "n={n} threshold={threshold} mst={mst} mark_mst={mark_mst}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `skip_edges` drops the edge list and nothing else, except where clustering reads it.
+    #[test]
+    fn skipping_edges_changes_nothing_else() {
+        let n = 12;
+        let m = matrix(n, sparse(n, &cells(9, n)));
+        for knn in [None, Some(2)] {
+            let opts = |skip_edges| BuildSsnOptions {
+                cluster: true,
+                knn,
+                viewer: Some(ViewerOptions::default()),
+                skip_edges,
+                ..BuildSsnOptions::default()
+            };
+            let (full, skipped) = (outcome(&m, &opts(false)), outcome(&m, &opts(true)));
+            assert!(!full.0.is_empty());
+            if knn.is_some() {
+                assert_eq!(skipped.0, full.0, "--knn alone clusters off the edges");
+            } else {
+                assert!(skipped.0.is_empty());
+            }
+            assert_eq!((&skipped.2, &skipped.3), (&full.2, &full.3));
+        }
+    }
 }
