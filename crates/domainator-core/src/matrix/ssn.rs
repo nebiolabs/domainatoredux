@@ -189,7 +189,7 @@ fn sparse_pair_score(value: f64, other: Option<f64>) -> f64 {
 /// descending scores. `total_cmp`'s order is the bits with every bit of a negative
 /// flipped and the sign bit of a positive flipped, compared unsigned; that map is a
 /// bijection, so [`score_from_desc_key`] undoes it exactly.
-fn desc_key(score: f64) -> u64 {
+pub(crate) fn desc_key(score: f64) -> u64 {
     let bits = score.to_bits();
     let ascending = if bits >> 63 == 1 {
         !bits
@@ -200,7 +200,7 @@ fn desc_key(score: f64) -> u64 {
 }
 
 /// The inverse of [`desc_key`].
-fn score_from_desc_key(key: u64) -> f64 {
+pub(crate) fn score_from_desc_key(key: u64) -> f64 {
     let ascending = !key;
     // A set top bit here was a clear sign bit before.
     f64::from_bits(if ascending >> 63 == 1 {
@@ -558,10 +558,23 @@ pub fn mst_knn_edge_counts_by_threshold(
     tree: &MaxTree,
     max_k: usize,
 ) -> Vec<Vec<u64>> {
+    // Only a node's `max_k` best neighbors are ranked. The edges arrive best first, so a
+    // node stops collecting once it holds `max_k` and the score falls below its last;
+    // neighbors tied with that last one are still collected, because the ranking breaks
+    // ties by index, not by arrival.
+    let collect = |list: &mut Vec<(f64, usize)>, score: f64, other: usize| {
+        if list.len() < max_k
+            || list
+                .last()
+                .is_some_and(|last| last.0.total_cmp(&score).is_eq())
+        {
+            list.push((score, other));
+        }
+    };
     let mut neighbors: Vec<Vec<(f64, usize)>> = vec![Vec::new(); tree.n_nodes];
     for (score, hi, lo) in edges.iter() {
-        neighbors[hi].push((score, lo));
-        neighbors[lo].push((score, hi));
+        collect(&mut neighbors[hi], score, lo);
+        collect(&mut neighbors[lo], score, hi);
     }
     // (score, best rank) per (larger index, smaller index) pair, ranks from 1.
     let mut ranked: HashMap<(usize, usize), (f64, usize)> = HashMap::new();
@@ -1378,6 +1391,38 @@ mod tests {
             for k in 1..=max_k {
                 let kept = mst_knn_edge_list(&m, k, threshold, true).len() as u64;
                 assert_eq!(counts[row][k - 1], kept, "threshold {threshold}, k {k}");
+            }
+        }
+    }
+
+    /// With `max_k` below the degrees, ties at a node's `k`-th neighbor still rank by
+    /// index, however the edges arrived.
+    #[test]
+    fn mst_knn_counts_rank_ties_past_the_cutoff() {
+        let mut rng = Lcg(11);
+        let n = 20;
+        let mut entries = Vec::new();
+        for hi in 1..n {
+            for lo in 0..hi {
+                if rng.below(3) > 0 {
+                    entries.push((hi, lo, [1.0, 2.0, 2.0, 3.0][rng.below(4) as usize]));
+                }
+            }
+        }
+        let m = sym_matrix(n, &entries);
+        let tree = MaxTree::from_matrix(&m);
+        for max_k in 1..=3 {
+            let counts =
+                mst_knn_edge_counts_by_threshold(&SortedEdges::from_matrix(&m), &tree, max_k);
+            for (row, &threshold) in tree.thresholds().iter().enumerate() {
+                for k in 1..=max_k {
+                    let kept = mst_knn_edge_list(&m, k, threshold, true).len() as u64;
+                    assert_eq!(
+                        counts[row][k - 1],
+                        kept,
+                        "max_k {max_k}, threshold {threshold}, k {k}"
+                    );
+                }
             }
         }
     }

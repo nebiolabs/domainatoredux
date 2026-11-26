@@ -25,8 +25,15 @@ parity with. How versions are assigned: `docs/development.md`, "Versioning and r
   XGMML is written. On a 10,086-node network with 33.5M edges, `matrix_report` went from
   45 s to 2.6 s and `build_ssn --html_out` from 9 s to 2.2 s; an 80,000-node network,
   whose dense copies would have needed about 100 GB, now takes 4 s and 2 GB. The outputs
-  are byte-identical. `transform_matrix --mst` shares the faster tree build, and
-  `split_by_cluster` the clustering that no longer densifies.
+  are byte-identical. `split_by_cluster` shares the clustering that no longer densifies.
+- **`--mst`/`--knn` sparsification is much faster and lighter.** `transform_matrix`,
+  `seq_dist`, `kmer_dist`, `compare_contigs`, `structure_dist` and `build_ssn --knn`
+  computed each pair's score through hash maps over every matrix entry (one of them
+  never read) and fully sorted every node's neighbors to keep its best `k`. The scores
+  are now computed once, in parallel, and each node's best `k` found by a partial sort.
+  On the same network, `transform_matrix --mst --knn 3` went from 65 s and 9.2 GB to
+  2.8 s and 2.6 GB. `matrix_report --knn_projection` ranks only each node's best 25
+  neighbors too (its stage went from 3.2 s to 0.7 s). The outputs are byte-identical.
 - **`.gz`/`.bgz` outputs are compressed on several cores.** Every tool's compressed
   output, and the GUI's install of a reference FASTA, now compresses its BGZF blocks in
   parallel instead of on the thread writing the records, using the tool's `--cpu`

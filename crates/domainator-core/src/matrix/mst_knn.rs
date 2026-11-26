@@ -10,13 +10,19 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{build_sparse_max, csr_index, csr_row, DataMatrix, Storage};
+use rayon::prelude::*;
+
+use super::ssn::{desc_key, score_from_desc_key};
+use super::{
+    balanced_row_ranges, build_sparse_max, csr_index, csr_row, csr_rows_sorted,
+    for_each_lower_pair, DataMatrix, Storage,
+};
 
 /// A canonical undirected pair, always `(min_index, max_index)`.
 type Pair = (usize, usize);
 /// The pairs an MST/kNN pass keeps, in upstream's edge-dict insertion order (the MST
 /// in tree order, then each node's ranked neighbors in node order), plus the
-/// symmetric score chosen for each.
+/// symmetric score of each kept pair that has one.
 type KeptEdges = (Vec<Pair>, HashMap<Pair, f64>);
 
 /// How the maximum spanning forest breaks ties between equal-scoring edges, which
@@ -106,20 +112,321 @@ impl UnionFind {
     }
 }
 
-/// Prune `m` (which must be square) to MST ∪ OR-symmetric kNN edges.
-///
-/// Edge candidates are the *symmetric* scores `max(M[i,j], M[j,i])`; the MST is
-/// the maximum spanning forest over them, and each node contributes its top-`k`
-/// neighbors by symmetric score (an edge survives if it is in *either*
-/// endpoint's top-`k` — the OR-symmetric rule). The diagonal and the original
-/// *directional* off-diagonal values of every kept pair are written back,
-/// matching the sparse branch of the Python implementation.
+/// The symmetric candidate score of a pair stored as `a` and `b` (`None` = not stored):
+/// the max over its **non-zero** stored sides, folded with `>` from `-inf` (so a NaN
+/// never wins), or `None` when no side is non-zero. Zeros are skipped *before* the max,
+/// unlike the SSN tree's rule, so a pair stored only as a negative keeps it. This is
+/// [`mst_knn_kept_by_maps`]'s `sym` rule, pair by pair.
+fn sym_pair_score(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    let mut best = None;
+    for v in [a, b].into_iter().flatten() {
+        if v != 0.0 {
+            let e = best.get_or_insert(f64::NEG_INFINITY);
+            if v > *e {
+                *e = v;
+            }
+        }
+    }
+    best
+}
+
+/// Every pair's symmetric score, both directions, as CSR: row `x` lists `(y, score)`
+/// for every `y != x` with a score, in ascending `y`. A node's neighbor list for the
+/// kNN ranking, and the score of any pair by binary search.
+struct SymScores {
+    indptr: Vec<usize>,
+    cols: Vec<u32>,
+    scores: Vec<f64>,
+}
+
+impl SymScores {
+    fn row(&self, x: usize) -> std::ops::Range<usize> {
+        self.indptr[x]..self.indptr[x + 1]
+    }
+
+    /// The score of the pair `(x, y)`, if it has one.
+    fn get(&self, x: usize, y: usize) -> Option<f64> {
+        let row = self.row(x);
+        let at = self.cols[row.clone()].binary_search(&node_u32(y)).ok()?;
+        Some(self.scores[row.start + at])
+    }
+
+    /// Build them from `m`, or `None` for a sparse matrix whose rows are not sorted.
+    ///
+    /// First the lower triangle, by row ranges in parallel (a sparse matrix through
+    /// [`for_each_lower_pair`]); then the full rows, each output range filling only its
+    /// own rows: its lower half copied, its upper half gathered from the later rows by
+    /// binary search.
+    fn from_matrix(m: &DataMatrix) -> Option<SymScores> {
+        let n = m.nrows();
+        let lower_rows = |rows: std::ops::Range<usize>| -> (Vec<usize>, Vec<u32>, Vec<f64>) {
+            let (mut lengths, mut cols, mut scores) = (Vec::new(), Vec::new(), Vec::new());
+            let mut push_row = |cols: &Vec<u32>| lengths.push(cols.len());
+            match &m.storage {
+                Storage::Dense(d) => {
+                    let nc = m.ncols();
+                    for hi in rows {
+                        for lo in 0..hi {
+                            let pair = (Some(d[hi * nc + lo]), Some(d[lo * nc + hi]));
+                            if let Some(s) = sym_pair_score(pair.0, pair.1) {
+                                cols.push(node_u32(lo));
+                                scores.push(s);
+                            }
+                        }
+                        push_row(&cols);
+                    }
+                }
+                Storage::Sparse {
+                    values,
+                    indices,
+                    indptr,
+                } => {
+                    // Rows are visited in order, so a row ends when the next begins.
+                    let mut current = rows.start;
+                    for_each_lower_pair(values, indices, indptr, rows.clone(), |hi, lo, a, b| {
+                        while current < hi {
+                            push_row(&cols);
+                            current += 1;
+                        }
+                        if let Some(s) = sym_pair_score(a, b) {
+                            cols.push(node_u32(lo));
+                            scores.push(s);
+                        }
+                    });
+                    while current < rows.end {
+                        push_row(&cols);
+                        current += 1;
+                    }
+                }
+            }
+            (lengths, cols, scores)
+        };
+        let ranges = match &m.storage {
+            Storage::Dense(_) => balanced_row_ranges(n, |r| r * r.saturating_sub(1) / 2),
+            Storage::Sparse {
+                indices, indptr, ..
+            } => {
+                if !csr_rows_sorted(n, indices, indptr) {
+                    return None;
+                }
+                balanced_row_ranges(n, |r| csr_index(indptr[r]))
+            }
+        };
+        let pieces: Vec<_> = ranges.into_par_iter().map(lower_rows).collect();
+
+        // The lower triangle as one CSR (each piece's lengths are cumulative within it).
+        let mut l_indptr = Vec::with_capacity(n + 1);
+        l_indptr.push(0usize);
+        let total: usize = pieces.iter().map(|p| p.1.len()).sum();
+        let (mut l_cols, mut l_scores) = (Vec::with_capacity(total), Vec::with_capacity(total));
+        for (lengths, cols, scores) in pieces {
+            let base = l_cols.len();
+            l_indptr.extend(lengths.iter().map(|&len| base + len));
+            l_cols.extend(cols);
+            l_scores.extend(scores);
+        }
+
+        // Full rows: the lower half of `x` is its own row, the upper half is `x`'s
+        // column in every later row.
+        let mut degree: Vec<usize> = (0..n).map(|x| l_indptr[x + 1] - l_indptr[x]).collect();
+        for &c in &l_cols {
+            degree[c as usize] += 1;
+        }
+        let mut indptr = Vec::with_capacity(n + 1);
+        indptr.push(0usize);
+        for x in 0..n {
+            indptr.push(indptr[x] + degree[x]);
+        }
+        let mut cols = vec![0u32; indptr[n]];
+        let mut scores = vec![0.0f64; indptr[n]];
+        let ranges = balanced_row_ranges(n, |r| indptr[r]);
+        let mut slices = Vec::with_capacity(ranges.len());
+        let (mut cols_rest, mut scores_rest) = (&mut cols[..], &mut scores[..]);
+        for rows in &ranges {
+            let len = indptr[rows.end] - indptr[rows.start];
+            let (c, c_rest) = cols_rest.split_at_mut(len);
+            let (s, s_rest) = scores_rest.split_at_mut(len);
+            (cols_rest, scores_rest) = (c_rest, s_rest);
+            slices.push((rows.clone(), c, s));
+        }
+        slices.into_par_iter().for_each(|(rows, out_c, out_s)| {
+            let base = indptr[rows.start];
+            let mut next: Vec<usize> = rows.clone().map(|x| indptr[x] - base).collect();
+            for x in rows.clone() {
+                let own = l_indptr[x]..l_indptr[x + 1];
+                let at = next[x - rows.start];
+                out_c[at..at + own.len()].copy_from_slice(&l_cols[own.clone()]);
+                out_s[at..at + own.len()].copy_from_slice(&l_scores[own.clone()]);
+                next[x - rows.start] += own.len();
+            }
+            for h in rows.start + 1..n {
+                let row = l_indptr[h]..l_indptr[h + 1];
+                let from =
+                    row.start + l_cols[row.clone()].partition_point(|&c| (c as usize) < rows.start);
+                for k in from..row.end {
+                    let c = l_cols[k] as usize;
+                    if c >= rows.end {
+                        break;
+                    }
+                    let slot = &mut next[c - rows.start];
+                    out_c[*slot] = node_u32(h);
+                    out_s[*slot] = l_scores[k];
+                    *slot += 1;
+                }
+            }
+        });
+        Some(SymScores {
+            indptr,
+            cols,
+            scores,
+        })
+    }
+}
+
+fn node_u32(i: usize) -> u32 {
+    u32::try_from(i).expect("node indices fit in u32")
+}
+
+/// `(score, a, b)` as a key whose ascending order is score descending, then `a`
+/// ascending, then `b` ascending: the streaming and per-cell trees' order.
+fn ascending_tie_key(score: f64, a: usize, b: usize) -> u128 {
+    ((desc_key(score) as u128) << 64) | ((node_u32(a) as u128) << 32) | node_u32(b) as u128
+}
+
+/// The pairs of a Kruskal scan over `keys` ([`ascending_tie_key`]s, sorted here) that
+/// join two components and pass the lower bound, as canonical pairs in scan order.
+fn kruskal_kept(n: usize, mut keys: Vec<u128>, lower_bound: f64) -> Vec<Pair> {
+    keys.par_sort_unstable();
+    let mut uf = UnionFind::new(n);
+    let mut kept = Vec::new();
+    for key in keys {
+        let score = score_from_desc_key((key >> 64) as u64);
+        let (a, b) = (((key >> 32) as u32) as usize, (key as u32) as usize);
+        if uf.union(a, b) && passes_lb(score, lower_bound) {
+            kept.push((a.min(b), a.max(b)));
+        }
+    }
+    kept
+}
+
 /// Compute the kept undirected edge set (canonical pairs `a < b`) for MST ∪
-/// OR-symmetric kNN, along with the symmetric candidate scores `max(M[i,j],
-/// M[j,i])` per pair. Shared by [`apply_mst_knn`] (which writes the pruned
-/// matrix) and `build_ssn`'s `--mst_knn` edge list, so both select identical
-/// edges.
+/// OR-symmetric kNN, along with the symmetric candidate score `max(M[i,j], M[j,i])`
+/// of each kept pair. Shared by [`apply_mst_knn`] (which writes the pruned matrix) and
+/// `build_ssn`'s `--mst_knn` edge list, so both select identical edges.
+///
+/// Edge candidates are the *symmetric* scores ([`sym_pair_score`]); the MST is the
+/// maximum spanning forest over them, and each node contributes its top-`k` neighbors
+/// by symmetric score (an edge survives if it is in *either* endpoint's top-`k` — the
+/// OR-symmetric rule).
+///
+/// The scores are computed once into [`SymScores`]; each node's `k` best neighbors are
+/// a partial sort of its row, taken in parallel. A sparse matrix whose rows are not
+/// sorted goes through [`mst_knn_kept_by_maps`], which selects the same edges.
 pub(crate) fn mst_knn_kept(
+    m: &DataMatrix,
+    k: usize,
+    lower_bound: f64,
+    include_mst: bool,
+    ties: TreeTies,
+) -> KeptEdges {
+    let n = m.nrows();
+    let Some(sym) = SymScores::from_matrix(m) else {
+        return mst_knn_kept_by_maps(m, k, lower_bound, include_mst, ties);
+    };
+
+    let mut seen: HashSet<Pair> = HashSet::new();
+    let mut kept: Vec<Pair> = Vec::new();
+    let mut scores: HashMap<Pair, f64> = HashMap::new();
+
+    // --- MST (Kruskal over the maximum spanning forest) ---
+    // Skipped entirely for a pure `--knn` graph, which therefore does NOT preserve
+    // the connected components of the input. The forest is built over all nonzero
+    // edges; an edge is kept only when it also passes the lower bound.
+    let tree: Vec<Pair> = match (include_mst, ties) {
+        (false, _) => Vec::new(),
+        (true, TreeTies::Batch) => super::ssn::MaxTree::from_matrix(m)
+            .edges
+            .iter()
+            .filter(|e| passes_lb(e.weight, lower_bound))
+            .map(|e| (e.i.min(e.j), e.i.max(e.j)))
+            .collect(),
+        (true, TreeTies::Streaming) => {
+            // (score, larger, smaller): each row's entries below its diagonal.
+            let keys: Vec<u128> = (0..n)
+                .into_par_iter()
+                .flat_map_iter(|x| {
+                    let sym = &sym;
+                    sym.row(x)
+                        .take_while(move |&p| (sym.cols[p] as usize) < x)
+                        .map(move |p| ascending_tie_key(sym.scores[p], x, sym.cols[p] as usize))
+                })
+                .collect();
+            kruskal_kept(n, keys, lower_bound)
+        }
+        (true, TreeTies::Entries) => {
+            let mut keys = Vec::new();
+            for_each_entry(m, |r, c, v| {
+                if v != 0.0 && r != c {
+                    keys.push(ascending_tie_key(v, r, c));
+                }
+            });
+            kruskal_kept(n, keys, lower_bound)
+        }
+    };
+    for pair in tree {
+        if seen.insert(pair) {
+            kept.push(pair);
+            if let Some(s) = sym.get(pair.0, pair.1) {
+                scores.insert(pair, s);
+            }
+        }
+    }
+
+    // --- OR-symmetric kNN ---
+    // `k == 0` selects no neighbors at all, which with include_mst is how
+    // `--mst_knn 0` spells "MST only". Each node's neighbors ranked by descending
+    // symmetric score, ties by neighbor index ascending; keep the top-k that pass the
+    // lower bound. Only the first `k` in that order can be kept, so a partial sort
+    // finds them.
+    if k > 0 {
+        let chosen: Vec<Vec<(usize, f64)>> = (0..n)
+            .into_par_iter()
+            .map_init(Vec::new, |ranked: &mut Vec<u128>, node| {
+                ranked.clear();
+                ranked.extend(
+                    sym.row(node)
+                        .map(|p| ((desc_key(sym.scores[p]) as u128) << 64) | sym.cols[p] as u128),
+                );
+                if ranked.len() > k {
+                    ranked.select_nth_unstable(k - 1);
+                    ranked.truncate(k);
+                }
+                ranked.sort_unstable();
+                ranked
+                    .iter()
+                    .map(|&key| (key as u32 as usize, score_from_desc_key((key >> 64) as u64)))
+                    .take_while(|&(_, score)| passes_lb(score, lower_bound))
+                    .collect()
+            })
+            .collect();
+        for (node, neighbors) in chosen.into_iter().enumerate() {
+            for (neighbor, score) in neighbors {
+                let pair = (node.min(neighbor), node.max(neighbor));
+                if seen.insert(pair) {
+                    kept.push(pair);
+                    scores.insert(pair, score);
+                }
+            }
+        }
+    }
+
+    (kept, scores)
+}
+
+/// [`mst_knn_kept`] through maps over every entry: the original implementation, for a
+/// sparse matrix whose rows are not sorted, and the oracle the fast path is tested
+/// against. Its map holds every pair's score, not only the kept ones'.
+fn mst_knn_kept_by_maps(
     m: &DataMatrix,
     k: usize,
     lower_bound: f64,
@@ -239,17 +546,11 @@ pub fn apply_mst_knn(
 ) -> DataMatrix {
     let n = m.nrows();
 
-    // Directional off-diagonal values and the diagonal (random-access lookups).
-    let mut cell: HashMap<(usize, usize), f64> = HashMap::new();
-    let mut diagonal: HashMap<usize, f64> = HashMap::new();
+    // The diagonal is kept as stored; the last non-zero entry of a cell stored twice wins.
+    let mut diagonal: Vec<Option<f64>> = vec![None; n];
     for_each_entry(m, |r, c, v| {
-        if v == 0.0 {
-            return;
-        }
-        if r == c {
-            diagonal.insert(r, v);
-        } else {
-            cell.insert((r, c), v);
+        if r == c && v != 0.0 {
+            diagonal[r] = Some(v);
         }
     });
 
@@ -259,15 +560,14 @@ pub fn apply_mst_knn(
     let mut rows_v: Vec<i64> = Vec::new();
     let mut cols_v: Vec<i64> = Vec::new();
     let mut vals_v: Vec<f64> = Vec::new();
-    for (&i, &v) in &diagonal {
-        if v != 0.0 {
+    for (i, v) in diagonal.into_iter().enumerate() {
+        if let Some(v) = v {
             rows_v.push(i as i64);
             cols_v.push(i as i64);
             vals_v.push(v);
         }
     }
-    // Both cells get the symmetric max, not their own directional value.
-    let _ = &cell;
+    // Both cells of a kept pair get its symmetric max, not their own directional value.
     for &(a, b) in &kept {
         let value = sym.get(&(a, b)).copied().unwrap_or(0.0);
         if value != 0.0 {
@@ -351,5 +651,175 @@ mod tests {
         assert_eq!(batch, [(1, 2), (0, 2)]);
         let (streaming, _) = mst_knn_kept(&m, 0, 0.0, true, TreeTies::Streaming);
         assert_eq!(streaming, [(0, 1), (0, 2)]);
+    }
+
+    /// Row-major cells from a small pool (heavy ties, negatives, NaN, the infinities),
+    /// as symmetric, one-sided and asymmetric pairs, with a few diagonal entries.
+    fn random_cells(seed: u64, n: usize) -> Vec<f64> {
+        let mut state = seed;
+        let mut next = move |m: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % m
+        };
+        let pool = [
+            1.0,
+            2.0,
+            2.0,
+            5.5,
+            -3.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.25,
+        ];
+        let mut d = vec![0.0; n * n];
+        for hi in 1..n {
+            for lo in 0..hi {
+                let v = pool[next(pool.len() as u64) as usize];
+                match next(6) {
+                    0 | 1 => {}
+                    2 => {
+                        d[hi * n + lo] = v;
+                        d[lo * n + hi] = v;
+                    }
+                    3 => d[hi * n + lo] = v,
+                    4 => d[lo * n + hi] = v,
+                    _ => {
+                        d[hi * n + lo] = v;
+                        d[lo * n + hi] = pool[next(pool.len() as u64) as usize];
+                    }
+                }
+            }
+        }
+        for i in (0..n).step_by(3) {
+            d[i * n + i] = 9.0;
+        }
+        d
+    }
+
+    fn matrix(n: usize, storage: Storage) -> DataMatrix {
+        let labels: Vec<String> = (0..n).map(|i| format!("n{i}")).collect();
+        DataMatrix {
+            rows: labels.clone(),
+            cols: labels,
+            row_lengths: None,
+            col_lengths: None,
+            data_type: "score".into(),
+            storage,
+        }
+    }
+
+    /// CSR of the non-zero cells, each row reordered by `fixup`.
+    fn sparse(n: usize, d: &[f64], fixup: impl Fn(&mut Vec<(i32, f64)>)) -> Storage {
+        let (mut values, mut indices, mut indptr) = (Vec::new(), Vec::new(), vec![0i32]);
+        for r in 0..n {
+            let mut row: Vec<(i32, f64)> = (0..n)
+                .filter(|&c| d[r * n + c] != 0.0)
+                .map(|c| (c as i32, d[r * n + c]))
+                .collect();
+            fixup(&mut row);
+            for (c, v) in row {
+                indices.push(c);
+                values.push(v);
+            }
+            indptr.push(values.len() as i32);
+        }
+        Storage::Sparse {
+            values,
+            indices,
+            indptr,
+        }
+    }
+
+    fn sparse_bits(m: &DataMatrix) -> (Vec<u64>, Vec<i32>, Vec<i32>) {
+        match &m.storage {
+            Storage::Sparse {
+                values,
+                indices,
+                indptr,
+            } => (
+                values.iter().map(|v| v.to_bits()).collect(),
+                indices.clone(),
+                indptr.clone(),
+            ),
+            Storage::Dense(_) => panic!("a pruned matrix is sparse"),
+        }
+    }
+
+    /// The fast path keeps the same pairs, in the same order, with the same scores, as
+    /// the maps it replaced: every tie rule, `k` (0, small, past every degree), and a
+    /// lower bound below, at and above zero; dense, sparse and unsorted-sparse input.
+    #[test]
+    fn the_fast_path_keeps_what_the_maps_kept() {
+        for (seed, n) in [(1, 1), (2, 2), (3, 6), (4, 13), (5, 24)] {
+            let d = random_cells(seed, n);
+            for m in [
+                matrix(n, Storage::Dense(d.clone())),
+                matrix(n, sparse(n, &d, |_| {})),
+                matrix(n, sparse(n, &d, |row| row.reverse())),
+            ] {
+                for ties in [TreeTies::Batch, TreeTies::Streaming, TreeTies::Entries] {
+                    for (k, include_mst) in
+                        [(0, true), (1, false), (2, true), (3, false), (40, true)]
+                    {
+                        for lower_bound in [-5.0, 0.0, 1.5] {
+                            let (kept, scores) =
+                                mst_knn_kept(&m, k, lower_bound, include_mst, ties);
+                            let (want, all) =
+                                mst_knn_kept_by_maps(&m, k, lower_bound, include_mst, ties);
+                            let what =
+                                format!("n={n} {ties:?} k={k} mst={include_mst} lb={lower_bound}");
+                            assert_eq!(kept, want, "{what}");
+                            for pair in &kept {
+                                assert_eq!(
+                                    scores.get(pair).map(|s| s.to_bits()),
+                                    all.get(pair).map(|s| s.to_bits()),
+                                    "{what} {pair:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The pruned matrix is the same as before, the diagonal included.
+    #[test]
+    fn the_pruned_matrix_is_unchanged() {
+        for (seed, n) in [(7, 9), (8, 17)] {
+            let d = random_cells(seed, n);
+            for m in [
+                matrix(n, Storage::Dense(d.clone())),
+                matrix(n, sparse(n, &d, |_| {})),
+            ] {
+                for ties in [TreeTies::Batch, TreeTies::Streaming, TreeTies::Entries] {
+                    let fast = apply_mst_knn(&m, 2, 0.0, true, ties);
+                    // The same assembly over the maps' selection.
+                    let (kept, all) = mst_knn_kept_by_maps(&m, 2, 0.0, true, ties);
+                    let (mut rows, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
+                    for i in 0..n {
+                        let v = d[i * n + i];
+                        if v != 0.0 {
+                            rows.push(i as i64);
+                            cols.push(i as i64);
+                            vals.push(v);
+                        }
+                    }
+                    for (a, b) in kept {
+                        let value = all.get(&(a, b)).copied().unwrap_or(0.0);
+                        if value != 0.0 {
+                            rows.extend([a as i64, b as i64]);
+                            cols.extend([b as i64, a as i64]);
+                            vals.extend([value, value]);
+                        }
+                    }
+                    let want = matrix(n, build_sparse_max(rows, cols, vals, n, n));
+                    assert_eq!(sparse_bits(&fast), sparse_bits(&want), "n={n} {ties:?}");
+                }
+            }
+        }
     }
 }
