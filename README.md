@@ -152,15 +152,10 @@ the structure tools run [foldseek](https://github.com/steineggerlab/foldseek) or
 
 ## Vendored libraries
 
-Three dependencies are built from patched copies in [`vendor/`](vendor/) instead of the
+Two dependencies are built from patched copies in [`vendor/`](vendor/) instead of the
 published crates. Each change is small and listed in that directory's `PATCHES.md` or
 `CHANGELOG.md`.
 
-- **[hdf5-pure](https://github.com/stephenberry/hdf5-pure)** 0.20.0 (MIT): writes the
-  matrix attributes as variable-length UTF-8 strings, which h5py reads back as `str` rather
-  than `bytes`, and reads enum attributes such as h5py's boolean `SYMMETRIC_LABELS`, which
-  the release silently drops. Both are needed for HDF5 matrices that the Python suite can
-  read and write.
 - **[candle-core](https://github.com/huggingface/candle)** 0.11.1 (MIT or Apache-2.0):
   loads the CUDA libraries when they are first used instead of linking them. A GPU build
   then still starts on a machine without CUDA, and runs on the CPU.

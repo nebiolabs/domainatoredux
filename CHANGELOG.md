@@ -8,6 +8,12 @@ parity with. How versions are assigned: `docs/development.md`, "Versioning and r
 
 ### Fixed
 
+- **Matrices with more than 65,535 labels can be read back.** Every tool that writes an
+  `.hdf5` matrix (`transform_matrix`, `seq_dist`, `kmer_dist`, `structure_dist`,
+  `compare_contigs`, ...) wrote a file whose row and column labels neither
+  domainatoredux nor h5py could read once there were more than 65,535 of them. The fix
+  came with moving from a patched copy of `hdf5-pure` 0.20 to the published 0.48, which
+  needs no local patches.
 - **`format_db --compress` uses `--cpu`.** It compressed on one core and wrote shards
   one after another. Now shards are written in parallel, and each file's BGZF blocks are
   compressed across the threads, as upstream's native compressor does. The output bytes

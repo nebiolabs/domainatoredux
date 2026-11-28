@@ -14,7 +14,6 @@ A virtual Cargo workspace: three library/binary crates, two Tauri apps, one WASM
 | `crates/domainator-cli/` | thin clap front end — arg parsing and I/O wiring only. Binary name `domainatoredux`. |
 | `apps/domainatoredux-gui/` | the Tauri v2 + Svelte 5 desktop app. Its Rust side is a thin `#[tauri::command]` layer over `app_support`. |
 | `apps/genbank-summary/`, `wasm_apps/genbank-summary/` | a small standalone Tauri app and its browser/WASM twin. |
-| `vendor/hdf5-pure/` | a patched dependency (below). |
 
 Every tool is a library function as well as a subcommand, mirroring the Python suite's
 convention, which is what makes the GUI able to reuse them directly.
@@ -134,17 +133,19 @@ These gate parity. Grep the owning module before changing any of them.
 insertion order. Python writes with `sort_keys=True`, which is why parity compares *parsed*
 JSON and byte equality is not a contract there.
 
-## Vendored `hdf5-pure`
+## Matrix HDF5 through `hdf5-pure`
 
-`vendor/hdf5-pure/` is a local copy of `hdf5-pure` 0.20.0 wired in via `[patch.crates-io]`,
-carrying two additive patches (see its `CHANGELOG.md`):
+Matrix files are read and written with the published pure-Rust `hdf5-pure` crate, called
+only from `matrix/hdf5_io.rs`. Two of its behaviors matter for compatibility with the
+Python suite:
 
-1. `AttrValue::VarLenUtf8(String)` — a scalar variable-length UTF-8 string attribute, so
-   h5py reads the matrix attributes back as `str`. The published crate only offers
-   fixed-length strings, which h5py returns as `bytes`.
-2. Enum attributes decode to their underlying integer instead of being silently dropped
-   from `attrs()` — h5py stores a numpy-bool attribute (like `SYMMETRIC_LABELS`) as an enum
-   over `int8`.
+1. String attributes are written as variable-length UTF-8 (`AttrValue::VarLenString`), so
+   h5py reads the matrix attributes back as `str`, not `bytes`.
+2. Enum attributes decode to their underlying integer. h5py stores a numpy-bool attribute
+   (like `SYMMETRIC_LABELS`) as an enum over `int8`.
+
+Releases up to 0.20 needed local patches for both, and also wrote label datasets with
+more than 65,535 entries that no reader could open. 0.48 needs no patches.
 
 Matrix symmetry is determined on read by the **presence of `COL_LABELS`**, which is the
 actual on-disk contract and is robust even when the `SYMMETRIC_LABELS` attribute is absent.

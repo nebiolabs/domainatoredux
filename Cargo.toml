@@ -14,7 +14,7 @@ hmmer-pure-rs = "0.8"
 # Exact pin: infernox is a byte-parity port of Infernal 1.1.5, and a release that changed
 # its hits would change `.cm` annotations, so a bump is a deliberate re-verification.
 infernox = "=0.2.0"
-hdf5-pure = "0.20"
+hdf5-pure = "0.48"
 rayon = "1"
 num_cpus = "1"
 sysinfo = { version = "0.38", default-features = false, features = ["system"] }
@@ -70,13 +70,7 @@ opt-level = 3
 lto = true
 codegen-units = 1
 
-# Vendored hdf5-pure carrying a local patch: a scalar variable-length UTF-8
-# string attribute (`AttrValue::VarLenUtf8`) so the matrix HDF5 attrs
-# (ARRAY_TYPE/DATA_TYPE/MATRIX_FILE_VERSION) read back as Python `str`, which
-# the published 0.20.0 only exposes as fixed-length strings (h5py -> bytes).
 [patch.crates-io]
-hdf5-pure = { path = "vendor/hdf5-pure" }
-
 # Vendored candle-core 0.11.1 with one line changed: cudarc's `dynamic-linking` becomes
 # `dynamic-loading`, so a `cuda` build opens libcuda, cuBLAS and cuRAND on first use
 # instead of linking them, and starts (on the CPU) on machines without them. Cargo

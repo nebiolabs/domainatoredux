@@ -53,12 +53,7 @@ fn read_err<E: std::fmt::Debug>(e: E) -> io::Error {
 }
 
 fn attr_string(attrs: &std::collections::HashMap<String, AttrValue>, key: &str) -> Option<String> {
-    match attrs.get(key)? {
-        AttrValue::VarLenUtf8(s) | AttrValue::String(s) | AttrValue::AsciiString(s) => {
-            Some(s.clone())
-        }
-        _ => None,
-    }
+    attrs.get(key)?.as_str().map(str::to_owned)
 }
 
 /// Read a [`DataMatrix`] from an HDF5 file written by this module or the Python
@@ -469,9 +464,9 @@ pub fn write(path: &str, m: &DataMatrix) -> io::Result<()> {
     let mut builder = FileBuilder::new();
     builder.set_attr(
         MATRIX_FILE_VERSION_ATTR,
-        AttrValue::VarLenUtf8(MATRIX_FILE_VERSION.into()),
+        AttrValue::VarLenString(MATRIX_FILE_VERSION.into()),
     );
-    builder.set_attr(ARRAY_TYPE_ATTR, AttrValue::VarLenUtf8(array_type.into()));
+    builder.set_attr(ARRAY_TYPE_ATTR, AttrValue::VarLenString(array_type.into()));
     if m.is_integer_bool() {
         // Upstream's bool matrices are int8.
         let flags: Vec<i8> = values.iter().map(|&v| i8::from(v == 1.0)).collect();
@@ -487,7 +482,7 @@ pub fn write(path: &str, m: &DataMatrix) -> io::Result<()> {
         .with_i32_data(&indptr);
     add_labels_and_lengths(&mut builder, m, symmetric);
     builder.set_attr(SYMMETRIC_LABELS_ATTR, AttrValue::I64(symmetric as i64));
-    builder.set_attr(DATA_TYPE_ATTR, AttrValue::VarLenUtf8(m.data_type.clone()));
+    builder.set_attr(DATA_TYPE_ATTR, AttrValue::VarLenString(m.data_type.clone()));
     builder.write(Path::new(path)).map_err(write_err)
 }
 
@@ -581,6 +576,65 @@ mod tests {
             .len()
     }
 
+    /// More than 65,535 labels: the label datasets span several HDF5 global heap
+    /// collections (one holds at most 65,535 objects). The vendored writer once
+    /// put them all in one and wrapped the object index, so neither we nor h5py
+    /// could read the labels back.
+    #[test]
+    fn more_labels_than_one_global_heap_collection_holds_round_trip() {
+        let n = 70_000usize;
+        let labels: Vec<String> = (0..n).map(|k| format!("s{k}")).collect();
+        // A path graph, stored as both triangles: symmetric, so only ROW_LABELS.
+        let (mut values, mut indices, mut indptr) = (Vec::new(), Vec::new(), vec![0i32]);
+        for r in 0..n {
+            for c in [r.checked_sub(1), Some(r + 1).filter(|&c| c < n)]
+                .into_iter()
+                .flatten()
+            {
+                values.push(50.0);
+                indices.push(c as i32);
+            }
+            indptr.push(values.len() as i32);
+        }
+        let chain = DataMatrix {
+            rows: labels.clone(),
+            cols: labels.clone(),
+            row_lengths: None,
+            col_lengths: None,
+            data_type: "score".into(),
+            storage: Storage::Sparse {
+                values,
+                indices,
+                indptr,
+            },
+        };
+        let path = scratch("many_labels_sym.hdf5");
+        write(&path, &chain).unwrap();
+        assert_eq!(array_type(&path), SPARSE_CSR_UPPER_TRIANGLE);
+        let back = read(&path).unwrap();
+        assert!(back.rows == labels && back.cols == labels);
+
+        // Distinct column labels: COL_LABELS is written too.
+        let cols: Vec<String> = (0..n).map(|k| format!("c{k}")).collect();
+        let rect = DataMatrix {
+            rows: vec!["only".into()],
+            cols: cols.clone(),
+            row_lengths: None,
+            col_lengths: None,
+            data_type: "score".into(),
+            storage: Storage::Sparse {
+                values: vec![1.0],
+                indices: vec![(n - 1) as i32],
+                indptr: vec![0, 1],
+            },
+        };
+        let path = scratch("many_labels_rect.hdf5");
+        write(&path, &rect).unwrap();
+        let back = read(&path).unwrap();
+        assert!(back.cols == cols);
+        assert_eq!(back.rows, ["only"]);
+    }
+
     /// An exactly symmetric matrix is stored as its upper triangle and read back whole.
     #[test]
     fn a_symmetric_matrix_round_trips_through_its_upper_triangle() {
@@ -653,9 +707,9 @@ mod tests {
         let mut builder = FileBuilder::new();
         builder.set_attr(
             MATRIX_FILE_VERSION_ATTR,
-            AttrValue::VarLenUtf8("3.0".into()),
+            AttrValue::VarLenString("3.0".into()),
         );
-        builder.set_attr(ARRAY_TYPE_ATTR, AttrValue::VarLenUtf8(SPARSE_CSR.into()));
+        builder.set_attr(ARRAY_TYPE_ATTR, AttrValue::VarLenString(SPARSE_CSR.into()));
         let path = scratch("v3.hdf5");
         builder.write(Path::new(&path)).unwrap();
         let Err(err) = read(&path) else {

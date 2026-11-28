@@ -51,16 +51,16 @@ workspace actually feels slow — not urgent today.
 
 ## Which DB (if we do it)
 
-The project already made the relevant call once: it **vendored a pure-Rust
+The project already made the relevant call once: it **chose a pure-Rust
 `hdf5-pure`** specifically to avoid a C dependency (the only non-pure runtime dep is
 the external `diamond` binary). That ethos — pure Rust, painless Windows
 cross-compilation — should decide this too.
 
 - **redb** — pure-Rust, embedded, ACID, single file. **Recommended** if we add one:
-  consistent with the vendored-hdf5 decision, no C toolchain, trivial cross-compile.
+  consistent with the pure-Rust hdf5 decision, no C toolchain, trivial cross-compile.
   Key-value/table API (no SQL), which is plenty for path-keyed caches.
 - **rusqlite (bundled SQLite)** — mature and SQL-rich, but reintroduces a **C build
-  dependency**, undoing the reason `hdf5-pure` was vendored and adding Windows
+  dependency**, undoing the reason `hdf5-pure` was chosen and adding Windows
   cross-compile friction. Avoid unless we genuinely need SQL queries.
 - **turso (libSQL Rust rewrite)** — pure-Rust and SQLite-compatible, but **alpha**;
   too immature to depend on now. Revisit later.
