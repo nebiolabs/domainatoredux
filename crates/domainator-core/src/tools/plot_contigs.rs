@@ -6,7 +6,8 @@
 //! color and details (record annotations and `--metadata` values, as text), and each drawn
 //! feature's name, type, color, parts and qualifiers.
 
-use std::collections::HashMap;
+use std::borrow::Borrow;
+use std::collections::{HashMap, HashSet};
 use std::io;
 
 use serde_json::{json, Value};
@@ -200,7 +201,7 @@ pub fn read_metadata(texts: &[String]) -> (Vec<String>, HashMap<String, HashMap<
                 columns.push((*name).to_string());
             }
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         for line in lines {
             if line.is_empty() {
                 continue;
@@ -231,7 +232,23 @@ pub fn plot_contigs_data(
     opts: &PlotContigsOptions,
     metadata: &[String],
 ) -> io::Result<Value> {
-    let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidInput, msg);
+    plot_contigs_data_stream(records.iter().map(Ok::<_, io::Error>), opts, metadata)
+}
+
+/// [`plot_contigs_data`] over records read one at a time: each contig's entry is built
+/// as it arrives and the record dropped, so memory follows the page rather than the
+/// sequences. Colors are filled in at the end, since the `--color_by` palette depends on
+/// every value present. The first `Err` stops it.
+pub fn plot_contigs_data_stream<R, E>(
+    records: impl IntoIterator<Item = Result<R, E>>,
+    opts: &PlotContigsOptions,
+    metadata: &[String],
+) -> Result<Value, E>
+where
+    R: Borrow<SeqRecord>,
+    E: From<io::Error>,
+{
+    let invalid = |msg: String| E::from(io::Error::new(io::ErrorKind::InvalidInput, msg));
     let (columns, values) = read_metadata(metadata);
     if let Some(color_by) = &opts.color_by {
         if !columns.contains(color_by) {
@@ -240,29 +257,55 @@ pub fn plot_contigs_data(
             )));
         }
     }
-    let contig_metadata: Vec<Vec<(String, String)>> = records
-        .iter()
-        .map(|record| {
+
+    let mut contigs: Vec<Value> = Vec::new();
+    // Each contig's `--color_by` value, and the distinct values in first-seen order.
+    let mut by: Vec<Option<String>> = Vec::new();
+    let mut present: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for record in records {
+        let record = record?;
+        let record: &SeqRecord = record.borrow();
+        let row: Vec<(String, String)> = {
             let row = values.get(&record.id);
             columns
                 .iter()
                 .filter_map(|c| row.and_then(|r| r.get(c)).map(|v| (c.clone(), v.clone())))
                 .collect()
-        })
-        .collect();
-
-    let mut colors = vec![DEFAULT_CONTIG_COLOR.to_string(); records.len()];
-    if let Some(color_by) = &opts.color_by {
-        let by: Vec<Option<&String>> = contig_metadata
-            .iter()
-            .map(|row| row.iter().find(|(c, _)| c == color_by).map(|(_, v)| v))
-            .collect();
-        let mut present: Vec<String> = Vec::new();
-        for value in by.iter().flatten() {
-            if !present.contains(value) {
-                present.push((*value).clone());
+        };
+        if let Some(color_by) = &opts.color_by {
+            let value = row
+                .iter()
+                .find(|(c, _)| c == color_by)
+                .map(|(_, v)| v.clone());
+            if let Some(v) = &value {
+                if seen.insert(v.clone()) {
+                    present.push(v.clone());
+                }
             }
+            by.push(value);
         }
+        let features = record
+            .features
+            .iter()
+            .filter(|f| opts.types.contains(&f.kind))
+            .map(feature_to_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(invalid)?;
+        let details: Vec<Value> = contig_details(record, &row)
+            .into_iter()
+            .map(|(label, text)| json!([label, text]))
+            .collect();
+        contigs.push(json!({
+            "name": record.id,
+            "length": record.len(),
+            "color": DEFAULT_CONTIG_COLOR,
+            "details": details,
+            "features": features,
+        }));
+    }
+
+    if opts.color_by.is_some() {
         let palette: HashMap<String, String> = match &opts.color_table {
             None => {
                 let offset = usize::try_from(opts.palette_offset).map_err(|_| {
@@ -281,31 +324,9 @@ pub fn plot_contigs_data(
                 })
                 .collect(),
         };
-        for (color, value) in colors.iter_mut().zip(&by) {
-            *color = value.map_or(OTHER_COLOR.to_string(), |v| palette[v].clone());
+        for (contig, value) in contigs.iter_mut().zip(&by) {
+            contig["color"] = json!(value.as_ref().map_or(OTHER_COLOR, |v| palette[v].as_str()));
         }
-    }
-
-    let mut contigs = Vec::with_capacity(records.len());
-    for ((record, row), color) in records.iter().zip(&contig_metadata).zip(colors) {
-        let features = record
-            .features
-            .iter()
-            .filter(|f| opts.types.contains(&f.kind))
-            .map(feature_to_value)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(invalid)?;
-        let details: Vec<Value> = contig_details(record, row)
-            .into_iter()
-            .map(|(label, text)| json!([label, text]))
-            .collect();
-        contigs.push(json!({
-            "name": record.id,
-            "length": record.len(),
-            "color": color,
-            "details": details,
-            "features": features,
-        }));
     }
     Ok(json!({
         "types": opts.types,

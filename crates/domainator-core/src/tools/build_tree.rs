@@ -16,7 +16,6 @@ use crate::io::alignment::{guess_alphabet, read_alignment, sequences_for};
 use crate::io::newick::{self, Tree};
 use crate::matrix::cytoscape::NodeTable;
 use crate::matrix::hierarchy::{linkage, Method};
-use crate::matrix::transform::transform_values;
 use crate::matrix::DataMatrix;
 use crate::palette::OTHER_COLOR;
 use crate::tools::node_table::read_node_table;
@@ -65,28 +64,43 @@ pub fn condensed_distances(matrix: &DataMatrix, distance: &str) -> io::Result<Ve
         distance
     };
     let n = matrix.nrows();
-    let dense = if distance == "precomputed" {
-        matrix.densify()
-    } else {
-        let mut scored = DataMatrix {
-            rows: matrix.rows.clone(),
-            cols: matrix.cols.clone(),
-            row_lengths: None,
-            col_lengths: None,
-            data_type: matrix.data_type.clone(),
-            storage: crate::matrix::Storage::Dense(matrix.densify()),
-        };
-        transform_values(&mut scored, "score_dist");
-        scored
-            .densify()
-            .into_iter()
-            .map(|v| if v.is_nan() { 1.0 } else { v })
-            .collect()
+    // One dense copy, read in place: the condensed vector is the only other n² buffer
+    // UPGMA needs.
+    let dense = matrix.densify();
+    let maxes = (distance == "score_dist").then(|| {
+        let mut rmax = vec![f64::NEG_INFINITY; n];
+        let mut cmax = vec![f64::NEG_INFINITY; n];
+        for r in 0..n {
+            for c in 0..n {
+                let v = dense[r * n + c];
+                if v > rmax[r] {
+                    rmax[r] = v;
+                }
+                if v > cmax[c] {
+                    cmax[c] = v;
+                }
+            }
+        }
+        (rmax, cmax)
+    });
+    let dist = |r: usize, c: usize| {
+        let v = dense[r * n + c];
+        match &maxes {
+            None => v,
+            Some((rmax, cmax)) => {
+                let d = 1.0 - v / rmax[r].min(cmax[c]);
+                if d.is_nan() {
+                    1.0
+                } else {
+                    d
+                }
+            }
+        }
     };
     let mut condensed = Vec::with_capacity(n * n.saturating_sub(1) / 2);
     for i in 0..n {
         for j in i + 1..n {
-            condensed.push(dense[i * n + j].min(dense[j * n + i]));
+            condensed.push(dist(i, j).min(dist(j, i)));
         }
     }
     Ok(condensed)

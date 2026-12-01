@@ -1,10 +1,12 @@
 //! Matrix value transforms (`--mode`), mirroring `domainator.transform_matrix.MODES`.
 //!
-//! `score`/`bool` are no-ops here (the raw / 1.0 values are set during matrix
-//! construction). The normalizing modes densify first, matching the Python
-//! implementation which converts to a dense array for the row/column-max math.
+//! `bool`, `norm_score`, `row_norm_score` and `efi_score` change only the stored
+//! (nonzero) cells, as upstream's do, so a sparse matrix stays sparse: densifying one
+//! is 8 bytes a cell, 80 GB at 10^5 labels. Only the distance modes (`score_dist`,
+//! `efi_score_dist`) produce a dense matrix, since an absent pair is the maximum
+//! distance there.
 
-use super::{csr_row, DataMatrix, Storage};
+use super::{csr_index, csr_row, DataMatrix, Storage};
 
 /// `log10(2)`, the EFI score's per-bit factor.
 pub const LOG10_2: f64 = std::f64::consts::LOG10_2;
@@ -19,22 +21,150 @@ pub fn apply_mode(m: &mut DataMatrix, mode: &str) {
 
 /// Apply the value transform for `mode` to `m` in place **without** touching
 /// `data_type`. `score` is a pass-through; `bool` maps every value to `1.0`/`0.0`
-/// (`v > 0`); the rest densify and normalize as in `transform_matrix.MODES`.
+/// (`v > 0`); the rest normalize as in `transform_matrix.MODES`.
 pub fn transform_values(m: &mut DataMatrix, mode: &str) {
     match mode {
-        "score" => {}
-        "bool" => {
-            let mut d = m.densify();
-            for v in d.iter_mut() {
-                *v = if *v > 0.0 { 1.0 } else { 0.0 };
-            }
-            m.storage = Storage::Dense(d);
+        "bool" => map_stored(m, |_, _, v| if v > 0.0 { 1.0 } else { 0.0 }),
+        // score / min(row_max, col_max)
+        "norm_score" => {
+            let (rmax, cmax) = axis_maxes(m);
+            map_stored(m, |r, c, v| v / rmax[r].min(cmax[c]));
         }
-        "norm_score" | "row_norm_score" | "score_dist" | "efi_score" | "efi_score_dist" => {
-            dense_transform(m, mode)
+        // score / row_max
+        "row_norm_score" => {
+            let (rmax, _) = axis_maxes(m);
+            map_stored(m, |r, _, v| v / rmax[r]);
+        }
+        "efi_score" => efi_score(m),
+        "score_dist" => score_dist(m),
+        // 1 - (efi_score / min(row_max, col_max))
+        "efi_score_dist" => {
+            efi_score(m);
+            score_dist(m);
         }
         _ => {}
     }
+}
+
+/// Replace every stored cell's value `v` with `f(row, col, v)`; a cell that becomes 0
+/// is dropped from a sparse matrix. A dense matrix's zero cells are its absent ones and
+/// are left alone, as upstream's `coo_array` of a dense array leaves them out.
+fn map_stored(m: &mut DataMatrix, f: impl Fn(usize, usize, f64) -> f64) {
+    let nc = m.ncols();
+    match &mut m.storage {
+        Storage::Dense(d) => {
+            for (i, v) in d.iter_mut().enumerate() {
+                if *v != 0.0 {
+                    *v = f(i / nc, i % nc, *v);
+                }
+            }
+        }
+        Storage::Sparse {
+            values,
+            indices,
+            indptr,
+        } => {
+            let nrows = indptr.len().saturating_sub(1);
+            let mut kept = 0usize;
+            let mut start = 0usize;
+            for r in 0..nrows {
+                let end = csr_index(indptr[r + 1]);
+                for k in start..end {
+                    let v = f(r, csr_index(indices[k]), values[k]);
+                    if v != 0.0 {
+                        values[kept] = v;
+                        indices[kept] = indices[k];
+                        kept += 1;
+                    }
+                }
+                start = end;
+                indptr[r + 1] = i32::try_from(kept).expect("CSR index fits i32");
+            }
+            values.truncate(kept);
+            indices.truncate(kept);
+        }
+    }
+}
+
+/// Row and column maxima, an absent cell counting as 0 (upstream `_axis_maxes`).
+fn axis_maxes(m: &DataMatrix) -> (Vec<f64>, Vec<f64>) {
+    let (nr, nc) = (m.nrows(), m.ncols());
+    let mut rmax = vec![f64::NEG_INFINITY; nr];
+    let mut cmax = vec![f64::NEG_INFINITY; nc];
+    match &m.storage {
+        Storage::Dense(d) => {
+            for r in 0..nr {
+                for c in 0..nc {
+                    let v = d[r * nc + c];
+                    if v > rmax[r] {
+                        rmax[r] = v;
+                    }
+                    if v > cmax[c] {
+                        cmax[c] = v;
+                    }
+                }
+            }
+        }
+        Storage::Sparse {
+            values,
+            indices,
+            indptr,
+        } => {
+            let mut col_stored = vec![0usize; nc];
+            for (r, row_max) in rmax.iter_mut().enumerate() {
+                let row = csr_row(indptr, r);
+                if row.len() < nc {
+                    *row_max = 0.0;
+                }
+                for k in row {
+                    let (c, v) = (csr_index(indices[k]), values[k]);
+                    col_stored[c] += 1;
+                    if v > *row_max {
+                        *row_max = v;
+                    }
+                    if v > cmax[c] {
+                        cmax[c] = v;
+                    }
+                }
+            }
+            for (col_max, &stored) in cmax.iter_mut().zip(&col_stored) {
+                if stored < nr && *col_max < 0.0 {
+                    *col_max = 0.0;
+                }
+            }
+        }
+    }
+    (rmax, cmax)
+}
+
+/// `-log10[2^(-score) * (row_len * col_len)]` = `score*log10(2) - (log10(row_len) +
+/// log10(col_len))`, values `<= 0` dropped (upstream `efi_score`, which sums the two
+/// length terms first so a symmetric matrix stays exactly symmetric). An absent cell
+/// would be negative, so only stored cells are computed.
+fn efi_score(m: &mut DataMatrix) {
+    let (rl, cl) = efi_logs(m, m.nrows(), m.ncols());
+    map_stored(m, |r, c, v| {
+        let v = v * LOG10_2 - (rl[r] + cl[c]);
+        if v > 0.0 {
+            v
+        } else {
+            0.0
+        }
+    });
+}
+
+/// `1 - (score / min(row_max, col_max))`: dense, since every absent pair is at the
+/// maximum distance.
+fn score_dist(m: &mut DataMatrix) {
+    let (nr, nc) = (m.nrows(), m.ncols());
+    let (rmax, cmax) = axis_maxes(m);
+    let mut d = m.densify();
+    for r in 0..nr {
+        for c in 0..nc {
+            d[r * nc + c] = 1.0 - d[r * nc + c] / rmax[r].min(cmax[c]);
+        }
+    }
+    m.storage = Storage::Dense(d);
 }
 
 /// Zero out every value `<= lb` (mirrors `transform_matrix.apply_lower_bound`).
@@ -70,102 +200,6 @@ pub fn apply_lower_bound(m: &mut DataMatrix, lb: f64) {
             *indptr = new_indptr;
         }
     }
-}
-
-/// Column-wise max over a row-major dense buffer.
-fn col_maxes(d: &[f64], nr: usize, nc: usize) -> Vec<f64> {
-    let mut out = vec![f64::NEG_INFINITY; nc];
-    for r in 0..nr {
-        for c in 0..nc {
-            let v = d[r * nc + c];
-            if v > out[c] {
-                out[c] = v;
-            }
-        }
-    }
-    out
-}
-
-/// Row-wise max over a row-major dense buffer.
-fn row_maxes(d: &[f64], nr: usize, nc: usize) -> Vec<f64> {
-    let mut out = vec![f64::NEG_INFINITY; nr];
-    for r in 0..nr {
-        for c in 0..nc {
-            let v = d[r * nc + c];
-            if v > out[r] {
-                out[r] = v;
-            }
-        }
-    }
-    out
-}
-
-fn dense_transform(m: &mut DataMatrix, mode: &str) {
-    let (nr, nc) = (m.nrows(), m.ncols());
-    let mut d = m.densify();
-
-    match mode {
-        // score / min(row_max, col_max)
-        "norm_score" => {
-            let rmax = row_maxes(&d, nr, nc);
-            let cmax = col_maxes(&d, nr, nc);
-            for r in 0..nr {
-                for c in 0..nc {
-                    d[r * nc + c] /= rmax[r].min(cmax[c]);
-                }
-            }
-        }
-        // score / row_max
-        "row_norm_score" => {
-            let rmax = row_maxes(&d, nr, nc);
-            for r in 0..nr {
-                for c in 0..nc {
-                    d[r * nc + c] /= rmax[r];
-                }
-            }
-        }
-        // 1 - (score / min(row_max, col_max))
-        "score_dist" => {
-            let rmax = row_maxes(&d, nr, nc);
-            let cmax = col_maxes(&d, nr, nc);
-            for r in 0..nr {
-                for c in 0..nc {
-                    d[r * nc + c] = 1.0 - d[r * nc + c] / rmax[r].min(cmax[c]);
-                }
-            }
-        }
-        // -log10[2^(-score) * (row_len * col_len)] = score*log10(2) - log10(row_len) - log10(col_len)
-        // values <= 0 set to 0
-        "efi_score" => {
-            let (rl, cl) = efi_logs(m, nr, nc);
-            for r in 0..nr {
-                for c in 0..nc {
-                    let v = d[r * nc + c] * LOG10_2 - rl[r] - cl[c];
-                    d[r * nc + c] = if v > 0.0 { v } else { 0.0 };
-                }
-            }
-        }
-        // 1 - (efi_score / min(row_max, col_max))
-        "efi_score_dist" => {
-            let (rl, cl) = efi_logs(m, nr, nc);
-            for r in 0..nr {
-                for c in 0..nc {
-                    let v = d[r * nc + c] * LOG10_2 - rl[r] - cl[c];
-                    d[r * nc + c] = if v > 0.0 { v } else { 0.0 };
-                }
-            }
-            let rmax = row_maxes(&d, nr, nc);
-            let cmax = col_maxes(&d, nr, nc);
-            for r in 0..nr {
-                for c in 0..nc {
-                    d[r * nc + c] = 1.0 - d[r * nc + c] / rmax[r].min(cmax[c]);
-                }
-            }
-        }
-        _ => {}
-    }
-
-    m.storage = Storage::Dense(d);
 }
 
 /// `log10` of row and column lengths for the EFI modes (panics-free: callers
@@ -226,7 +260,7 @@ pub fn symmetrize(m: &mut DataMatrix, how: &str) -> Result<(), String> {
             let mut cells = std::collections::BTreeMap::new();
             for r in 0..n {
                 for k in csr_row(indptr, r) {
-                    cells.insert((r, super::csr_index(indices[k])), values[k]);
+                    cells.insert((r, csr_index(indices[k])), values[k]);
                 }
             }
             let mut out = std::collections::BTreeMap::new();
@@ -280,6 +314,45 @@ mod tests {
             indptr,
         };
         m
+    }
+
+    /// The stored-cell modes keep a sparse matrix sparse and give it the values a dense
+    /// copy gets; an absent cell counts as 0 in the row/column maxima, and an all-zero
+    /// row stays zero rather than 0/0 = NaN (upstream transforms stored cells only).
+    #[test]
+    fn stored_cell_modes_agree_sparse_and_dense() {
+        let cells = [
+            (0, 0, 10.0),
+            (0, 1, 4.0),
+            (1, 0, 5.0),
+            (1, 1, 8.0),
+            (2, 0, -1.0),
+        ];
+        for mode in ["bool", "norm_score", "row_norm_score", "efi_score"] {
+            let mut sp = sparse(4, &cells);
+            sp.row_lengths = Some(vec![10, 20, 30, 40]);
+            sp.col_lengths = sp.row_lengths.clone();
+            let mut dense = sparse(4, &cells);
+            dense.row_lengths = sp.row_lengths.clone();
+            dense.col_lengths = sp.row_lengths.clone();
+            dense.storage = Storage::Dense(sp.densify());
+            transform_values(&mut sp, mode);
+            transform_values(&mut dense, mode);
+            assert!(matches!(sp.storage, Storage::Sparse { .. }), "{mode}");
+            assert_eq!(sp.densify(), dense.densify(), "{mode}");
+            assert!(dense.densify().iter().all(|v| !v.is_nan()), "{mode}");
+        }
+        let mut m = sparse(4, &cells);
+        transform_values(&mut m, "norm_score");
+        // Row 2's only stored value is negative and its absent cells are 0, so its max
+        // is 0; column 0's max is 10.
+        let d = m.densify();
+        assert_eq!(d[0], 1.0);
+        assert_eq!(d[1], 0.5);
+        assert_eq!(d[4], 0.625);
+        assert_eq!(d[2 * 4], f64::NEG_INFINITY);
+        transform_values(&mut m, "bool");
+        assert_eq!(m.densify().iter().filter(|&&v| v == 1.0).count(), 4);
     }
 
     /// A pair found one way only is kept by max, deleted by min and halved by mean

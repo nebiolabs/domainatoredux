@@ -80,6 +80,40 @@ pub(crate) fn csr_rows_sorted(n: usize, indices: &[i32], indptr: &[i32]) -> bool
     (0..n).all(|r| indices[csr_row(indptr, r)].windows(2).all(|w| w[0] < w[1]))
 }
 
+/// A copy of CSR arrays with every row's columns strictly increasing, holding what
+/// [`DataMatrix::densify`] would read: each row sorted by column, and of a column stored
+/// more than once the last value. For a matrix [`csr_rows_sorted`] rejects, at
+/// `O(stored)` memory rather than a dense copy's `O(n²)`.
+pub(crate) fn sorted_csr_rows(
+    n: usize,
+    values: &[f64],
+    indices: &[i32],
+    indptr: &[i32],
+) -> (Vec<f64>, Vec<i32>, Vec<i32>) {
+    let (mut vals, mut idx, mut ptr) = (
+        Vec::with_capacity(values.len()),
+        Vec::with_capacity(indices.len()),
+        Vec::with_capacity(n + 1),
+    );
+    ptr.push(0i32);
+    let mut row: Vec<(i32, f64)> = Vec::new();
+    for r in 0..n {
+        row.clear();
+        row.extend(csr_row(indptr, r).map(|k| (indices[k], values[k])));
+        // Stable, so equal columns stay in storage order and the last one wins.
+        row.sort_by_key(|&(c, _)| c);
+        for (i, &(c, v)) in row.iter().enumerate() {
+            if row.get(i + 1).is_some_and(|&(next, _)| next == c) {
+                continue;
+            }
+            idx.push(c);
+            vals.push(v);
+        }
+        ptr.push(i32::try_from(vals.len()).expect("CSR index fits i32"));
+    }
+    (vals, idx, ptr)
+}
+
 /// For each row `hi` in `rows` of a square CSR whose rows are sorted
 /// ([`csr_rows_sorted`]), every pair `(hi, lo)`, `lo < hi`, with at least one side
 /// stored, in ascending `lo`: `f(hi, lo, M[hi, lo], M[lo, hi])`, `None` for a side not
@@ -375,6 +409,27 @@ mod tests {
             data_type: "score".into(),
             storage,
         }
+    }
+
+    /// Unsorted rows with a repeated column sort to what `densify` reads: the last
+    /// stored value of the column wins.
+    #[test]
+    fn sorted_csr_rows_reads_like_densify() {
+        let (values, indices, indptr) = (vec![3.0, 1.0, 2.0, 5.0], vec![1, 0, 1, 0], vec![0, 3, 4]);
+        let m = dm(Storage::Sparse {
+            values: values.clone(),
+            indices: indices.clone(),
+            indptr: indptr.clone(),
+        });
+        let sorted = sorted_csr_rows(2, &values, &indices, &indptr);
+        assert_eq!(sorted, (vec![1.0, 2.0, 5.0], vec![0, 1, 0], vec![0, 2, 3]));
+        assert!(csr_rows_sorted(2, &sorted.1, &sorted.2));
+        let resorted = dm(Storage::Sparse {
+            values: sorted.0,
+            indices: sorted.1,
+            indptr: sorted.2,
+        });
+        assert_eq!(resorted.densify(), m.densify());
     }
 
     #[test]

@@ -83,12 +83,18 @@ pub fn estimate_dense_text_size(m: &DataMatrix) -> u64 {
     let (nr, nc) = (m.nrows(), m.ncols());
     // Header: leading tab + tab-joined column labels + newline.
     let mut total: u64 = 1 + m.cols.join("\t").len() as u64 + 1;
-    let dense = m.densify();
     for r in 0..nr {
         // row_label, then for each column a tab + formatted cell, then newline.
         total += m.rows[r].len() as u64 + nc as u64 + 1;
-        for c in 0..nc {
-            total += py_float_str(dense[r * nc + c]).len() as u64;
+    }
+    // Every cell's formatted width, read from the storage as it is: densifying a
+    // sparse matrix to measure it is 8 bytes a cell, the size this guard exists for.
+    let cell_width = |v: f64| py_float_str(v).len() as u64;
+    match &m.storage {
+        Storage::Dense(d) => total += d.iter().map(|&v| cell_width(v)).sum::<u64>(),
+        Storage::Sparse { values, .. } => {
+            let zeros = (nr as u64) * (nc as u64) - values.len() as u64;
+            total += zeros * cell_width(0.0) + values.iter().map(|&v| cell_width(v)).sum::<u64>();
         }
     }
     total

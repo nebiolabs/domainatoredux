@@ -141,7 +141,9 @@ fn feature_sets(
     sets
 }
 
-/// Size of the intersection of two sorted, unique id vectors.
+/// Size of the intersection of two sorted, unique id vectors: the all-pairs reference
+/// the posting-list scoring is tested against.
+#[cfg(test)]
 fn intersection_size(a: &[u32], b: &[u32]) -> usize {
     let (mut i, mut j, mut n) = (0, 0, 0);
     while i < a.len() && j < b.len() {
@@ -180,6 +182,26 @@ fn combined_matrix(
         ));
     }
     let diag: f64 = metrics.iter().map(|(w, _)| *w).sum();
+    // Per metric, the contigs carrying each feature id: a row then visits only the
+    // contigs it shares a feature with, instead of intersecting with all n of them.
+    let postings: Vec<Vec<Vec<u32>>> = metrics
+        .iter()
+        .map(|(_, sets)| {
+            let n_ids = sets
+                .iter()
+                .filter_map(|s| s.last())
+                .max()
+                .map_or(0, |&m| m as usize + 1);
+            let mut lists: Vec<Vec<u32>> = vec![Vec::new(); n_ids];
+            for (j, set) in sets.iter().enumerate() {
+                let j = u32::try_from(j).expect("fewer than 2^32 contigs");
+                for &id in set {
+                    lists[id as usize].push(j);
+                }
+            }
+            lists
+        })
+        .collect();
 
     // Each row's scores are computed independently (reading the shared, read-only
     // feature sets); parallelize over rows, then concatenate the triples.
@@ -188,47 +210,58 @@ fn combined_matrix(
         use rayon::prelude::*;
         (0..n)
             .into_par_iter()
-            .map(|i| {
-                // Off-diagonal combined scores, plus the diagonal (each metric
-                // contributes 1.0 * weight). The diagonal competes for a top-k slot
-                // and is subject to `lb`, exactly as in the Python combined chunk.
-                let mut row_scores: HashMap<usize, f64> = HashMap::new();
-                row_scores.insert(i, diag);
-                for (w, sets) in &metrics {
-                    let si = &sets[i];
-                    if si.is_empty() {
-                        continue;
+            .map_init(
+                // Per thread: shared-feature counts by contig, and which are nonzero.
+                || (vec![0u32; n], Vec::<u32>::new()),
+                |(shared, touched), i| {
+                    // Off-diagonal combined scores, plus the diagonal (each metric
+                    // contributes 1.0 * weight). The diagonal competes for a top-k slot
+                    // and is subject to `lb`, exactly as in the Python combined chunk.
+                    let mut row_scores: HashMap<usize, f64> = HashMap::new();
+                    row_scores.insert(i, diag);
+                    for ((w, sets), lists) in metrics.iter().zip(&postings) {
+                        let si = &sets[i];
+                        for &id in si {
+                            for &j in &lists[id as usize] {
+                                if shared[j as usize] == 0 {
+                                    touched.push(j);
+                                }
+                                shared[j as usize] += 1;
+                            }
+                        }
+                        // Ascending, so each row adds its metrics' scores in the order
+                        // the all-pairs loop did.
+                        touched.sort_unstable();
+                        for &j in touched.iter() {
+                            let j = j as usize;
+                            let count = std::mem::take(&mut shared[j]) as usize;
+                            if j == i {
+                                continue;
+                            }
+                            let union = (si.len() + sets[j].len() - count) as f64;
+                            let score = count as f64 / union;
+                            if score > 0.0 {
+                                *row_scores.entry(j).or_insert(0.0) += w * score;
+                            }
+                        }
+                        touched.clear();
                     }
-                    for (j, sj) in sets.iter().enumerate() {
-                        if j == i || sj.is_empty() {
-                            continue;
-                        }
-                        let shared = intersection_size(si, sj);
-                        if shared == 0 {
-                            continue;
-                        }
-                        let union = (si.len() + sj.len() - shared) as f64;
-                        let score = shared as f64 / union;
-                        if score > 0.0 {
-                            *row_scores.entry(j).or_insert(0.0) += w * score;
-                        }
-                    }
-                }
 
-                // Optional top-k per row (by score desc, then column asc — matching
-                // Python's `np.lexsort((target_indices, -row_scores))`), then `lb`.
-                let mut entries: Vec<(usize, f64)> = row_scores.into_iter().collect();
-                if let Some(k) = k {
-                    entries.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-                    entries.truncate(k);
-                }
-                bar.inc(1);
-                entries
-                    .into_iter()
-                    .filter(|&(_, v)| !(opts.threshold > 0.0 && v <= opts.threshold))
-                    .map(|(j, v)| (i as i64, j as i64, v))
-                    .collect()
-            })
+                    // Optional top-k per row (by score desc, then column asc — matching
+                    // Python's `np.lexsort((target_indices, -row_scores))`), then `lb`.
+                    let mut entries: Vec<(usize, f64)> = row_scores.into_iter().collect();
+                    if let Some(k) = k {
+                        entries.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                        entries.truncate(k);
+                    }
+                    bar.inc(1);
+                    entries
+                        .into_iter()
+                        .filter(|&(_, v)| !(opts.threshold > 0.0 && v <= opts.threshold))
+                        .map(|(j, v)| (i as i64, j as i64, v))
+                        .collect()
+                },
+            )
             .collect()
     });
     drop(bar);
@@ -270,6 +303,21 @@ pub fn unique_records(records: Vec<SeqRecord>) -> Vec<SeqRecord> {
             first
         })
         .collect()
+}
+
+/// `rec` reduced to what [`compare_contigs`] reads: its id and its `Domainator`
+/// features. A caller that does not write the records back out keeps this instead of
+/// the whole record, so memory follows the domain annotations rather than the sequences,
+/// CDS translations and every other feature. The domain features are kept whole: also
+/// trimming their qualifiers saved little more, and freeing that many small strings
+/// while reading slowed the rest of the run by about 15%.
+pub fn scoring_record(mut rec: SeqRecord) -> SeqRecord {
+    rec.seq = Vec::new();
+    rec.description = String::new();
+    rec.annotations = Default::default();
+    rec.features.retain(|f| f.kind == DOMAIN_FEATURE_NAME);
+    rec.features.shrink_to_fit();
+    rec
 }
 
 /// The combined JI/AI similarity matrix of `records`. Of records sharing an id only
@@ -603,6 +651,50 @@ mod tests {
         assert_eq!(d[1], 0.0);
         assert_eq!(d[2], 0.0);
         assert!((d[0] - 1.0).abs() < 1e-9); // diagonal still 1.0 (0.5+0.5)
+    }
+
+    /// Scoring through posting lists gives exactly the all-pairs JI/AI sums, for
+    /// contigs that share nothing, share everything, repeat domains or have none.
+    #[test]
+    fn posting_lists_match_all_pairs_scoring() {
+        let recs = vec![
+            contig("A", &[("X", 10), ("Y", 50), ("Z", 90), ("X", 130)]),
+            contig("B", &[("X", 10), ("Y", 50), ("W", 90)]),
+            contig("C", &[("Q", 10)]),
+            contig("D", &[]),
+            contig("E", &[("Z", 10), ("X", 50), ("Y", 90), ("W", 130)]),
+            contig("F", &[("Y", 10), ("X", 50)]),
+        ];
+        let opts = CompareContigsOptions {
+            ji_weight: 0.3,
+            ai_weight: 0.7,
+            ..Default::default()
+        };
+        let n = recs.len();
+        let ji = feature_sets(&recs, Metric::Jaccard, None);
+        let ai = feature_sets(&recs, Metric::Adjacency, None);
+        let pair = |sets: &[Vec<u32>], i: usize, j: usize| {
+            let shared = intersection_size(&sets[i], &sets[j]);
+            if shared == 0 {
+                0.0
+            } else {
+                shared as f64 / (sets[i].len() + sets[j].len() - shared) as f64
+            }
+        };
+        let d = combined_matrix(&recs, &opts, None).densify();
+        for i in 0..n {
+            for j in 0..n {
+                let expected = if i == j {
+                    1.0
+                } else {
+                    let mut v = 0.0;
+                    v += 0.3 * pair(&ji, i, j);
+                    v += 0.7 * pair(&ai, i, j);
+                    v
+                };
+                assert_eq!(d[i * n + j], expected, "({i}, {j})");
+            }
+        }
     }
 
     /// A dense score matrix: 1 within a block, 0.1 between blocks.

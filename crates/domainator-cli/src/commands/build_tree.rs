@@ -72,12 +72,12 @@ pub fn run(args: &BuildTreeArgs) -> Result<()> {
 
     let tree = match (&args.input, &args.newick) {
         (Some(input), _) => {
-            let matrix = read_matrix(input).with_context(|| format!("reading matrix {input}"))?;
-            tree_from_matrix(
-                &subset_matrix(&matrix, &subset),
-                &args.algorithm,
-                &args.distance,
-            )?
+            let mut matrix =
+                read_matrix(input).with_context(|| format!("reading matrix {input}"))?;
+            if subset.is_some() {
+                matrix = subset_matrix(&matrix, &subset);
+            }
+            tree_from_matrix(&matrix, &args.algorithm, &args.distance)?
         }
         (None, Some(path)) => {
             let tree = tree_from_newick(path)?;

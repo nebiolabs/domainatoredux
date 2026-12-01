@@ -92,13 +92,13 @@ fn strip_domains_from_ends(
 /// trimmed away. Domain criteria only count annotations that pass `evalue` and
 /// `databases`.
 fn trim_contig(
-    record: &SeqRecord,
+    record: SeqRecord,
     opts: &TrimContigsOptions,
     domain_expr: Option<&BooleanEvaluator>,
 ) -> Option<SeqRecord> {
     let by_domain = opts.strip_domains.is_some() || domain_expr.is_some() || opts.no_domain;
     if opts.kb_truncation.is_none() && opts.cds_truncation.is_none() && !by_domain {
-        return Some(record.clone());
+        return Some(record);
     }
 
     let rec_len = record.seq.len() as i64;
@@ -111,7 +111,7 @@ fn trim_contig(
 
     // DomainatorCDS list, sorted by feature.location.start.
     let mut cdss =
-        DomainatorCds::list_from_contig(record, None, f64::NEG_INFINITY, false, None, false);
+        DomainatorCds::list_from_contig(&record, None, f64::NEG_INFINITY, false, None, false);
     cdss.sort_by_key(|c| c.feature.location.start());
 
     if !cdss.is_empty() && (by_domain || opts.cds_truncation.is_some()) {
@@ -192,17 +192,17 @@ fn trim_contig(
     }
 
     if left > 0 || right < rec_len {
-        let mut sliced = slice_forward(record, left, right);
+        let mut sliced = slice_forward(&record, left, right);
         // ACCESSION/VERSION keep the contig's.
         let part = Env {
             start: left,
             end: right,
             strand: 1,
         };
-        sliced.id = region_id(record, &[part], false);
+        sliced.id = region_id(&record, &[part], false);
         Some(sliced)
     } else {
-        Some(record.clone())
+        Some(record)
     }
 }
 
@@ -211,11 +211,14 @@ fn trim_contig(
 /// coordinates shifted by `-left`. Circular topology is dropped.
 fn slice_forward(record: &SeqRecord, left: i64, right: i64) -> SeqRecord {
     SeqRecord {
+        id: record.id.clone(),
+        name: record.name.clone(),
+        description: record.description.clone(),
         seq: record.seq[to_index(left)..to_index(right)].to_vec(),
-        features: slice_linear_features(record, left, right),
+        molecule_type: record.molecule_type.clone(),
         topology: Topology::Linear,
         annotations: slice_annotations(record),
-        ..record.clone()
+        features: slice_linear_features(record, left, right),
     }
 }
 
@@ -248,7 +251,7 @@ pub fn trim_record(
 ) -> Option<SeqRecord> {
     // Circular contigs are linearized before trimming (topology dropped).
     record.topology = Topology::Linear;
-    trim_contig(&record, opts, expr)
+    trim_contig(record, opts, expr)
 }
 
 #[cfg(test)]

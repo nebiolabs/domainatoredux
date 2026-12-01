@@ -53,9 +53,7 @@ use std::io::Write;
 use anyhow::{Context, Result};
 use domainator_core::search::hmm_read::{for_each_hmm_batch, read_hmm_file, Hmm, HmmerError};
 use domainator_core::search::hmm_write::write_hmm_output;
-use domainator_core::seq::SeqRecord;
 
-use crate::input::{load_all, InputMode};
 use crate::output::{is_stdin, Output};
 
 /// A usage error: reported like clap's own (`error: ...`, exit 2), for a check that
@@ -74,13 +72,6 @@ pub fn cpu_threads(cpu: i64) -> Result<usize> {
     usize::try_from(cpu).map_err(|_| {
         anyhow::anyhow!("--cpu must be 0 (all cores) or a positive number of threads, not {cpu}.")
     })
-}
-
-/// Every record of `inputs` (`-` is standard input, read as GenBank), FASTA read as
-/// protein. Only for a tool that needs them all at once; one that handles records
-/// one at a time reads [`crate::input::SeqInputs`].
-pub fn load_seq_inputs(inputs: &[String]) -> Result<Vec<SeqRecord>> {
-    load_all(inputs, InputMode::DETECT)
 }
 
 /// Read HMM profile files, each with the name it is reported under; `-` reads standard

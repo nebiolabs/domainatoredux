@@ -12,7 +12,7 @@
 //! `random.Random(12)`, written out as a literal upstream (seaborn is no longer
 //! a dependency). `AUTO_PALETTE` is a copy of that list.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::seq::SeqRecord;
 use crate::{DOMAIN_FEATURE_NAME, DOMAIN_SEARCH_BEST_HIT_NAME};
@@ -72,6 +72,9 @@ pub fn normalize_color_hex(color_hex: &str) -> Result<String, String> {
 pub struct ColorMap {
     /// Ordered (key -> color) so `--color_table_out` writes in first-seen order.
     entries: Vec<(String, String)>,
+    /// Where each key is in `entries` (its first occurrence): a linear search per
+    /// feature is quadratic in distinct domain names.
+    index: HashMap<String, usize>,
     /// If true, unknown keys get auto-assigned from [`AUTO_PALETTE`] (Python's
     /// `AutoColormap.__contains__` always returns True). If false, only keys in
     /// the fixed table match (Python's plain dict).
@@ -83,8 +86,13 @@ pub struct ColorMap {
 impl ColorMap {
     /// A fixed table from `read_color_table` (color-table path).
     pub fn from_table(table: Vec<(String, String)>) -> Self {
+        let mut index = HashMap::with_capacity(table.len());
+        for (i, (key, _)) in table.iter().enumerate() {
+            index.entry(key.clone()).or_insert(i);
+        }
         ColorMap {
             entries: table,
+            index,
             auto: false,
             next_color: 0,
         }
@@ -94,6 +102,7 @@ impl ColorMap {
     pub fn auto() -> Self {
         ColorMap {
             entries: Vec::new(),
+            index: HashMap::new(),
             auto: false,
             next_color: 0,
         }
@@ -106,10 +115,7 @@ impl ColorMap {
     }
 
     fn find(&self, key: &str) -> Option<&str> {
-        self.entries
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.as_str())
+        self.index.get(key).map(|&i| self.entries[i].1.as_str())
     }
 
     /// Look up (and, for the auto map, lazily assign) a color for `key`. Returns
@@ -121,6 +127,7 @@ impl ColorMap {
         if self.auto {
             let color = AUTO_PALETTE[self.next_color % AUTO_PALETTE.len()].to_string();
             self.next_color = (self.next_color + 1) % AUTO_PALETTE.len();
+            self.index.insert(key.to_string(), self.entries.len());
             self.entries.push((key.to_string(), color.clone()));
             Some(color)
         } else {
@@ -182,12 +189,9 @@ pub fn color_seqrecord_by_domain(
 ) {
     let ninf = f64::NEG_INFINITY;
     // cds_id -> (best_score, color); insertion order not needed here.
-    let mut new_cds_bitscores: std::collections::HashMap<String, f64> =
-        std::collections::HashMap::new();
-    let mut new_cds_colors: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
-    let mut new_search_hit_colors: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
+    let mut new_cds_bitscores: HashMap<String, f64> = HashMap::new();
+    let mut new_cds_colors: HashMap<String, String> = HashMap::new();
+    let mut new_search_hit_colors: HashMap<String, String> = HashMap::new();
 
     for feature in &mut record.features {
         if opts.clear {

@@ -1,12 +1,13 @@
 use anyhow::{anyhow, Result};
 use domainator_config::args::CompareContigsArgs;
 use domainator_core::tools::compare_contigs::{
-    check_sort_feasible, compare_contigs, hierarchical_order, sorted_records, unique_records,
-    CompareContigsOptions, LeafOrdering,
+    check_sort_feasible, compare_contigs, hierarchical_order, scoring_record, sorted_records,
+    unique_records, CompareContigsOptions, LeafOrdering,
 };
 use domainator_core::tools::select_common::parse_name_list;
 
-use super::{cpu_threads, load_seq_inputs};
+use super::cpu_threads;
+use crate::input::{InputMode, SeqInputs};
 use crate::output::{check_hdf_out, write_matrix_outputs, write_seq_outputs};
 
 pub fn run(args: &CompareContigsArgs) -> Result<()> {
@@ -36,10 +37,16 @@ pub fn run(args: &CompareContigsArgs) -> Result<()> {
         args.contigs.as_deref().unwrap_or_default(),
         args.contigs_file.as_deref(),
     )?;
-    let mut records = load_seq_inputs(&args.input)?;
-    if let Some(contigs) = &contigs {
-        records.retain(|r| contigs.contains(&r.id));
+    let mut inputs = SeqInputs::new(&args.input, InputMode::DETECT);
+    if let Some(contigs) = contigs {
+        inputs = inputs.with_contigs(contigs);
     }
+    // Only --genbank_out writes the records back; without it, each is reduced to its
+    // domain annotations as it is read.
+    let keep_whole = args.genbank_out.is_some();
+    let records = inputs
+        .map(|r| r.map(|r| if keep_whole { r } else { scoring_record(r) }))
+        .collect::<Result<Vec<_>>>()?;
     let records = unique_records(records);
     let leaf_ordering: LeafOrdering = args.leaf_ordering.parse().map_err(|e: String| anyhow!(e))?;
     if args.genbank_out.is_some() {

@@ -3,13 +3,12 @@ use std::io::Write;
 use anyhow::{anyhow, Result};
 use domainator_config::args::SummaryReportArgs;
 use domainator_core::io::python_json;
-use domainator_core::matrix::text::write_dense_text_to;
 use domainator_core::seq::taxonomy::default_ncbi_taxonomy_path;
 use domainator_core::tools::report_html::{render_report, Encoding, SUMMARY_REPORT_SHELL};
 use domainator_core::tools::select_common::parse_name_list;
 use domainator_core::tools::summary_report::{
-    cooccurrence_matrix, domains_tsv, render_text, summary_report_stream, to_html_data, to_json,
-    SummaryReportOptions,
+    domains_tsv, render_text, summary_report_stream, to_html_data, to_json,
+    write_cooccurrence_matrix, SummaryReportOptions,
 };
 
 use crate::input::{InputMode, SeqInputs};
@@ -75,7 +74,7 @@ pub fn run(args: &SummaryReportArgs) -> Result<()> {
     ] {
         if let Some(path) = path {
             let mut out = Output::create(path)?;
-            write_dense_text_to(&mut out, &cooccurrence_matrix(&report, fraction))?;
+            write_cooccurrence_matrix(&mut out, &report, fraction)?;
             out.finish()?;
         }
     }

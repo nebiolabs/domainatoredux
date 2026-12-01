@@ -13,11 +13,11 @@
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
+use std::io::{self, Write};
 
 use serde_json::{json, Map, Value};
 
 use crate::matrix::text::py_float_str;
-use crate::matrix::{DataMatrix, Storage};
 use crate::seq::partial::{feature_fragment_status, record_fragment_status, Partial};
 use crate::seq::taxonomy::NCBITaxonomy;
 use crate::seq::SeqRecord;
@@ -78,9 +78,14 @@ pub struct SummaryReport {
     /// Every counted domain, in first-encounter order: the axes of the co-occurrence
     /// matrices.
     pub cooccurrence_domains: Vec<String>,
-    /// Row-major `cooccurrence_domains`² counts: how many contigs carry both domains.
-    /// The diagonal is how many contigs carry each domain.
-    pub cooccurrence_counts: Vec<u64>,
+    /// One sparse row per entry of `cooccurrence_domains`: `(column index, count)` for
+    /// every domain that shares at least one contig with the row's, in first-seen
+    /// order. The count is how many contigs carry both; the row's own entry (always
+    /// present) is how many contigs carry it. Sparse because the dense square is
+    /// mostly zeros and quadratic in distinct names: 25k names, common with several
+    /// databases, are 5 GB dense. [`write_cooccurrence_matrix`] densifies a row at a
+    /// time.
+    pub cooccurrence_counts: Vec<Vec<(u32, u64)>>,
     /// Whether taxonomy was requested; the JSON then has a `taxonomy` list even when
     /// it is empty.
     pub report_taxonomy: bool,
@@ -106,7 +111,9 @@ fn median(sorted: &[f64]) -> f64 {
     crate::stats::percentile(sorted, 50.0)
 }
 
-/// Accumulator for one domain name across the whole input.
+/// Accumulator for one domain name across the whole input. Other domains are named by
+/// their id, their index in the first-encounter order: a pair list grows with
+/// (distinct names)², so a `String` per entry is gigabytes on a large input.
 #[derive(Default)]
 struct DomainAcc {
     count: u64,
@@ -115,25 +122,28 @@ struct DomainAcc {
     descriptions: HashSet<String>,
     /// How many contigs carrying this domain also carry each other domain, in the
     /// order the pairs were first seen, as upstream's dict keeps them.
-    correlations: Vec<(String, u64)>,
+    correlations: Vec<(u32, u64)>,
     /// Where each domain is in `correlations`.
-    correlation_index: HashMap<String, usize>,
+    correlation_index: HashMap<u32, u32>,
+    /// The (1-based) number of the last contig this domain was seen on, so a contig
+    /// lists it once however many copies it carries.
+    last_contig: usize,
 }
 
 impl DomainAcc {
-    fn correlation(&self, other: &str) -> Option<u64> {
+    fn correlation(&self, other: u32) -> Option<u64> {
         self.correlation_index
-            .get(other)
-            .map(|&i| self.correlations[i].1)
+            .get(&other)
+            .map(|&i| self.correlations[i as usize].1)
     }
 
-    fn add_correlation(&mut self, other: &str) {
-        match self.correlation_index.get(other) {
-            Some(&i) => self.correlations[i].1 += 1,
+    fn add_correlation(&mut self, other: u32) {
+        match self.correlation_index.get(&other) {
+            Some(&i) => self.correlations[i as usize].1 += 1,
             None => {
-                self.correlation_index
-                    .insert(other.to_string(), self.correlations.len());
-                self.correlations.push((other.to_string(), 1));
+                let i = u32::try_from(self.correlations.len()).expect("fewer than 2^32 domains");
+                self.correlation_index.insert(other, i);
+                self.correlations.push((other, 1));
             }
         }
     }
@@ -172,11 +182,16 @@ where
     let mut num_cdss = 0usize;
     let mut num_partial_cdss = 0usize;
     let mut num_fragment_proteins = 0usize;
-    let mut domains: HashMap<String, DomainAcc> = HashMap::new();
-    // First-encounter order. Python sorts an insertion-ordered dict with a *stable*
-    // sort, so equal counts keep the order the domains were first seen in -- not
-    // alphabetical order, which a HashMap would otherwise impose.
+    // First-encounter order, which is also each domain's id (its index here and in
+    // `domains`). Python sorts an insertion-ordered dict with a *stable* sort, so equal
+    // counts keep the order the domains were first seen in -- not alphabetical order,
+    // which a HashMap would otherwise impose.
     let mut domain_order: Vec<String> = Vec::new();
+    let mut domain_ids: HashMap<String, u32> = HashMap::new();
+    let mut domains: Vec<DomainAcc> = Vec::new();
+    // Domain ids present on the current contig, for the co-occurrence counts, in
+    // feature order (upstream's dict). Reused across contigs.
+    let mut contig_domains: Vec<u32> = Vec::new();
     // taxid -> count, insertion-ordered like Python's dict.
     let mut taxa_order: Vec<i64> = Vec::new();
     let mut taxa_counts: HashMap<i64, u64> = HashMap::new();
@@ -219,9 +234,7 @@ where
             }
         }
 
-        // Domain names present on THIS contig, for the co-occurrence counts, in feature
-        // order (upstream's dict).
-        let mut contig_domains: Vec<String> = Vec::new();
+        contig_domains.clear();
         for feature in &contig.features {
             if feature.kind == "CDS"
                 && (excluded_cds_ids.is_empty()
@@ -242,7 +255,7 @@ where
             }
             let db = qualifier(feature, "database").unwrap_or_default();
             if let Some(filter) = &db_filter {
-                if !filter.contains(db.as_str()) {
+                if !filter.contains(db) {
                     continue;
                 }
             }
@@ -252,15 +265,27 @@ where
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0.0);
 
-            if !contig_domains.contains(&name) {
-                contig_domains.push(name.clone());
+            let id = match domain_ids.get(name) {
+                Some(&id) => id,
+                None => {
+                    let id = u32::try_from(domain_order.len()).expect("fewer than 2^32 domains");
+                    domain_ids.insert(name.to_string(), id);
+                    domain_order.push(name.to_string());
+                    domains.push(DomainAcc::default());
+                    id
+                }
+            };
+            let acc = &mut domains[id as usize];
+            if acc.last_contig != num_contigs {
+                acc.last_contig = num_contigs;
+                contig_domains.push(id);
             }
-            if !domains.contains_key(&name) {
-                domain_order.push(name.clone());
+            if !acc.databases.contains(db) {
+                acc.databases.insert(db.to_string());
             }
-            let acc = domains.entry(name).or_default();
-            acc.databases.insert(db);
-            acc.descriptions.insert(description);
+            if !acc.descriptions.contains(description) {
+                acc.descriptions.insert(description.to_string());
+            }
             acc.count += 1;
             // Online mean, as Python computes it.
             let inv = 1.0 / acc.count as f64;
@@ -269,11 +294,10 @@ where
 
         // Co-occurrence is per *contig*, counted once per domain pair regardless of how
         // many copies of each the contig carries.
-        for d1 in &contig_domains {
-            for d2 in &contig_domains {
-                if let Some(acc) = domains.get_mut(d1) {
-                    acc.add_correlation(d2);
-                }
+        for &d1 in &contig_domains {
+            let acc = &mut domains[d1 as usize];
+            for &d2 in &contig_domains {
+                acc.add_correlation(d2);
             }
         }
     }
@@ -302,10 +326,11 @@ where
     focus_domains.sort();
     focus_domains.dedup();
     for focus in focus_domains {
-        let Some(acc) = domains.get(focus) else {
+        let Some(&id) = domain_ids.get(focus.as_str()) else {
             continue;
         };
-        let Some(self_count) = acc.correlation(focus) else {
+        let acc = &domains[id as usize];
+        let Some(self_count) = acc.correlation(id) else {
             continue;
         };
         if self_count == 0 {
@@ -314,34 +339,35 @@ where
         let row = acc
             .correlations
             .iter()
-            .map(|(other, n)| (other.clone(), 100.0 * *n as f64 / self_count as f64))
+            .map(|&(other, n)| {
+                (
+                    domain_order[other as usize].clone(),
+                    100.0 * n as f64 / self_count as f64,
+                )
+            })
             .collect();
         cooccurrence.push((focus.clone(), row));
     }
+    drop(domain_ids);
 
-    let n_domains = domain_order.len();
-    let mut cooccurrence_counts = vec![0u64; n_domains * n_domains];
-    for (i, d1) in domain_order.iter().enumerate() {
-        for (j, d2) in domain_order.iter().enumerate() {
-            cooccurrence_counts[i * n_domains + j] = domains[d1].correlation(d2).unwrap_or(0);
-        }
-    }
-    let cooccurrence_domains = domain_order.clone();
-
-    // Frequency table, most common first (upstream sorts with kind="stable").
+    // Frequency table, most common first (upstream sorts with kind="stable"). The
+    // sparse co-occurrence rows move into the report; the lookup indexes are dropped.
+    let mut cooccurrence_counts: Vec<Vec<(u32, u64)>> = Vec::with_capacity(domains.len());
     let mut rows: Vec<DomainRow> = domain_order
-        .into_iter()
-        .filter_map(|domain| {
-            let acc = domains.remove(&domain)?;
-            Some(DomainRow {
-                domain,
+        .iter()
+        .zip(domains)
+        .map(|(domain, acc)| {
+            cooccurrence_counts.push(acc.correlations);
+            DomainRow {
+                domain: domain.clone(),
                 database: join_sorted(acc.databases),
                 count: acc.count,
                 description: join_sorted(acc.descriptions),
                 avg_score: acc.avg_score,
-            })
+            }
         })
         .collect();
+    let cooccurrence_domains = domain_order;
     // Stable, so equal counts keep first-encounter order.
     rows.sort_by_key(|a| std::cmp::Reverse(a.count));
 
@@ -395,29 +421,63 @@ where
     })
 }
 
-/// The domain-by-domain co-occurrence matrix over every counted domain (upstream
-/// `write_cooccurence_matrix`): contig counts, or with `fraction` each row divided by
-/// its diagonal, the fraction of the row domain's contigs that also carry the column
-/// domain.
-pub fn cooccurrence_matrix(r: &SummaryReport, fraction: bool) -> DataMatrix {
+/// Write the domain-by-domain co-occurrence matrix over every counted domain (upstream
+/// `write_cooccurence_matrix`) as dense text, the layout of
+/// [`write_dense_text_to`](crate::matrix::text::write_dense_text_to): contig counts,
+/// or with `fraction` each row divided by its diagonal, the fraction of the row
+/// domain's contigs that also carry the column domain.
+///
+/// The file is `n²` cells, but only one row is ever dense in memory: building the
+/// whole matrix first is 8 bytes a cell, gigabytes for the 25k names a few databases
+/// over a metagenome reach.
+pub fn write_cooccurrence_matrix(
+    w: &mut impl Write,
+    r: &SummaryReport,
+    fraction: bool,
+) -> io::Result<()> {
     let n = r.cooccurrence_domains.len();
-    let mut values: Vec<f64> = r.cooccurrence_counts.iter().map(|&c| c as f64).collect();
-    if fraction {
-        for i in 0..n {
-            let diagonal = values[i * n + i];
-            for v in &mut values[i * n..(i + 1) * n] {
-                *v /= diagonal;
+    w.write_all(b"\t")?;
+    w.write_all(r.cooccurrence_domains.join("\t").as_bytes())?;
+    w.write_all(b"\n")?;
+
+    let mut dense: Vec<u64> = vec![0; n];
+    let mut line = String::new();
+    for (i, (domain, row)) in r
+        .cooccurrence_domains
+        .iter()
+        .zip(&r.cooccurrence_counts)
+        .enumerate()
+    {
+        for &(j, count) in row {
+            dense[j as usize] = count;
+        }
+        let diagonal = dense[i] as f64;
+        let value = |count: u64| {
+            if fraction {
+                count as f64 / diagonal
+            } else {
+                count as f64
+            }
+        };
+        // Most cells are zero; format that once per row.
+        let zero = py_float_str(value(0));
+        line.clear();
+        line.push_str(domain);
+        for &count in &dense {
+            line.push('\t');
+            if count == 0 {
+                line.push_str(&zero);
+            } else {
+                line.push_str(&py_float_str(value(count)));
             }
         }
+        line.push('\n');
+        w.write_all(line.as_bytes())?;
+        for &(j, _) in row {
+            dense[j as usize] = 0;
+        }
     }
-    DataMatrix {
-        rows: r.cooccurrence_domains.clone(),
-        cols: r.cooccurrence_domains.clone(),
-        row_lengths: None,
-        col_lengths: None,
-        data_type: String::new(),
-        storage: Storage::Dense(values),
-    }
+    w.flush()
 }
 
 /// The domain-frequency table as TSV, as pandas' `to_csv(sep="\t", index=False)`
@@ -455,12 +515,13 @@ fn join_sorted(values: HashSet<String>) -> String {
     v.join("; ")
 }
 
-fn qualifier(feature: &crate::seq::SeqFeature, key: &str) -> Option<String> {
+fn qualifier<'a>(feature: &'a crate::seq::SeqFeature, key: &str) -> Option<&'a str> {
     feature
         .qualifiers
         .iter()
         .find(|(k, _)| k == key)
-        .and_then(|(_, vals)| vals.first().cloned())
+        .and_then(|(_, vals)| vals.first())
+        .map(String::as_str)
 }
 
 fn contig_taxid(record: &SeqRecord) -> i64 {
@@ -468,17 +529,27 @@ fn contig_taxid(record: &SeqRecord) -> i64 {
 }
 
 /// Every co-occurrence row's columns, in first-seen order across the rows (the columns
-/// pandas gives a DataFrame built from them).
-fn cooccurrence_columns(r: &SummaryReport) -> Vec<&String> {
-    let mut columns: Vec<&String> = Vec::new();
-    for (_, row) in &r.cooccurrence {
-        for (column, _) in row {
-            if !columns.contains(&column) {
-                columns.push(column);
+/// pandas gives a DataFrame built from them), and each row's values keyed by column.
+/// A focus domain can share contigs with tens of thousands of others, so both are
+/// hashed: a linear search per column is quadratic in the row length.
+#[allow(clippy::type_complexity)] // (columns, per-row lookups); used by two writers only
+fn cooccurrence_table(r: &SummaryReport) -> (Vec<&str>, Vec<(&str, HashMap<&str, f64>)>) {
+    let mut columns: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let rows = r
+        .cooccurrence
+        .iter()
+        .map(|(row, values)| {
+            for (column, _) in values {
+                if seen.insert(column) {
+                    columns.push(column);
+                }
             }
-        }
-    }
-    columns
+            let values = values.iter().map(|(c, v)| (c.as_str(), *v)).collect();
+            (row.as_str(), values)
+        })
+        .collect();
+    (columns, rows)
 }
 
 /// The version of the `--json_out` document (upstream `JSON_SCHEMA_VERSION`).
@@ -529,17 +600,17 @@ pub fn to_json(r: &SummaryReport) -> Value {
         } else {
             // Upstream builds a DataFrame from the rows, so every row has every row's
             // columns, and pandas' fillna("") makes a missing one an empty string.
-            let columns = cooccurrence_columns(r);
+            let (columns, rows) = cooccurrence_table(r);
             let mut outer = Map::new();
-            for (row, cols) in &r.cooccurrence {
+            for (row, values) in rows {
                 let inner: Map<String, Value> = columns
                     .iter()
                     .map(|&c| {
-                        let value = cols.iter().find(|(d, _)| d == c).map(|(_, v)| *v);
-                        (c.clone(), value.map_or(json!(""), |v| json!(v)))
+                        let value = values.get(c);
+                        (c.to_string(), value.map_or(json!(""), |v| json!(v)))
                     })
                     .collect();
-                outer.insert(row.clone(), Value::Object(inner));
+                outer.insert(row.to_string(), Value::Object(inner));
             }
             Value::Object(outer)
         },
@@ -719,23 +790,21 @@ pub fn render_text(r: &SummaryReport) -> String {
     s.push('\n');
 
     if !r.cooccurrence.is_empty() {
-        let columns = cooccurrence_columns(r);
-        let rows: Vec<Vec<String>> = r
-            .cooccurrence
-            .iter()
+        let (columns, table) = cooccurrence_table(r);
+        let rows: Vec<Vec<String>> = table
+            .into_iter()
             .map(|(row, values)| {
-                let mut cells = vec![row.clone()];
-                cells.extend(columns.iter().map(|&c| {
-                    values
+                let mut cells = vec![row.to_string()];
+                cells.extend(
+                    columns
                         .iter()
-                        .find(|(d, _)| d == c)
-                        .map_or(String::new(), |(_, v)| format!("{v:.1}"))
-                }));
+                        .map(|&c| values.get(c).map_or(String::new(), |v| format!("{v:.1}"))),
+                );
                 cells
             })
             .collect();
         let mut header = vec!["domain"];
-        header.extend(columns.iter().map(|c| c.as_str()));
+        header.extend(columns.iter().copied());
         let mut right = vec![false];
         right.extend(columns.iter().map(|_| true));
         s.push_str(
@@ -773,6 +842,64 @@ pub fn render_text(r: &SummaryReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::seq::{Location, SeqFeature, Topology};
+
+    fn contig(id: &str, domains: &[&str]) -> SeqRecord {
+        let mut record = SeqRecord {
+            id: id.into(),
+            name: id.into(),
+            description: String::new(),
+            seq: vec![b'A'; 30],
+            molecule_type: Some("DNA".into()),
+            topology: Topology::Linear,
+            annotations: Default::default(),
+            features: Vec::new(),
+        };
+        for name in domains {
+            let mut f = SeqFeature::new(DOMAIN_FEATURE_NAME, Location::range(0, 9, 1));
+            f.set("name", *name);
+            f.set("database", "db");
+            record.features.push(f);
+        }
+        record
+    }
+
+    #[test]
+    fn cooccurrence_counts_each_pair_once_per_contig() {
+        // A twice on c1 still makes one A-B contig; C only shares c2 with A.
+        let records = [contig("c1", &["A", "B", "A"]), contig("c2", &["A", "C"])];
+        let report = summary_report(
+            &records,
+            &SummaryReportOptions {
+                focus_domains: vec!["A".into()],
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(report.cooccurrence_domains, ["A", "B", "C"]);
+        assert_eq!(report.domains[0].count, 3);
+        assert_eq!(
+            report.cooccurrence,
+            [(
+                "A".to_string(),
+                vec![("A".into(), 100.0), ("B".into(), 50.0), ("C".into(), 50.0)]
+            )]
+        );
+
+        let matrix = |fraction| {
+            let mut out = Vec::new();
+            write_cooccurrence_matrix(&mut out, &report, fraction).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(
+            matrix(false),
+            "\tA\tB\tC\nA\t2.0\t1.0\t1.0\nB\t1.0\t1.0\t0.0\nC\t1.0\t0.0\t1.0\n"
+        );
+        assert_eq!(
+            matrix(true),
+            "\tA\tB\tC\nA\t1.0\t0.5\t0.5\nB\t1.0\t1.0\t0.0\nC\t1.0\t0.0\t1.0\n"
+        );
+    }
 
     #[test]
     fn length_counts_tally_the_distinct_lengths() {

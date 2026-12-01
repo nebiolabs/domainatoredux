@@ -701,10 +701,10 @@ fn circular_focus_distances(slice: &SliceLoc, (a, b): (i64, i64), l: i64) -> (i6
 /// coordinates. Port of `slice_record_from_location` (upstream `8bf3c42`, where
 /// `truncate_features=True` became the only behavior any tool uses); the feature
 /// rules are [`slice_features`]'s.
-pub(crate) fn slice_record(
+pub(crate) fn slice_record<'a>(
     rec: &SeqRecord,
     slice: &SliceLoc,
-    keep_features: &[SeqFeature],
+    keep_features: impl IntoIterator<Item = &'a SeqFeature>,
 ) -> SeqRecord {
     // Build sequence and per-part coordinate shifts.
     let mut seq = Vec::new();
@@ -736,10 +736,10 @@ pub(crate) fn slice_record(
 
 /// `get_cds_neighborhood` keeps a neighborhood that is the whole of a circular
 /// contig (rotated to start at its focus) circular; every other slice is linear.
-pub(crate) fn neighborhood_record(
+pub(crate) fn neighborhood_record<'a>(
     rec: &SeqRecord,
     slice: &SliceLoc,
-    keep_features: &[SeqFeature],
+    keep_features: impl IntoIterator<Item = &'a SeqFeature>,
 ) -> SeqRecord {
     let mut region = slice_record(rec, slice, keep_features);
     let len: i64 = slice.parts.iter().map(|p| p.end - p.start).sum();
@@ -822,8 +822,8 @@ fn merge_intervals(mut intervals: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
 ///
 /// Pieces are listed in order along the feature and merged if they touch (`join` /
 /// single-part locations only); the original operator is kept.
-pub(crate) fn slice_features(
-    features: &[SeqFeature],
+pub(crate) fn slice_features<'a>(
+    features: impl IntoIterator<Item = &'a SeqFeature>,
     parts: &[Env],
     shifts: &[i64],
     is_protein: bool,
@@ -1044,10 +1044,20 @@ pub fn select_by_cds_hits(
     paired.sort_by_key(|(_, nb)| nb.sort_key(rec_len.max(1)));
     let (dom_list, cds_list): (Vec<DomainatorCds>, Vec<Cds>) = paired.into_iter().unzip();
 
-    let non_dom: Vec<SeqFeature> = get_non_domainator_features(rec)
-        .into_iter()
-        .cloned()
-        .collect();
+    // Features in upstream's `neighborhood_feature_index` order: non-Domainator
+    // features, then each sorted entry's Domainator features followed by its
+    // Domain_Search feature, which only the focus keeps. The writer's sort by start is
+    // stable, so this order decides features that share a start. `slice_record` drops
+    // the hit features the region cuts, and those outside it (upstream `8bf3c42`
+    // removed `get_cds_neighborhood`'s containment pre-filter). Built once per contig,
+    // with where each entry's search hit would go; a copy per hit is quadratic in a
+    // genome's CDSs.
+    let mut base: Vec<&SeqFeature> = get_non_domainator_features(rec);
+    let mut hit_position: Vec<usize> = Vec::with_capacity(dom_list.len());
+    for entry in &dom_list {
+        base.extend(entry.domain_features.iter());
+        hit_position.push(base.len());
+    }
 
     let mut out: Vec<Region> = Vec::new();
     let mut selected: Vec<SliceLoc> = Vec::new();
@@ -1075,21 +1085,13 @@ pub fn select_by_cds_hits(
         let hit = forward_intervals(search_hit);
         let slice = cds_neighborhood(rec_len, circular, &cds_list, focus_idx, range, Some(&hit));
 
-        // Features in upstream's `neighborhood_feature_index` order: non-Domainator
-        // features, then each sorted entry's Domainator features followed by its
-        // Domain_Search feature, which only the focus keeps. The writer's sort by start
-        // is stable, so this order decides features that share a start. `slice_record`
-        // drops the hit features the region cuts, and those outside it (upstream
-        // `8bf3c42` removed `get_cds_neighborhood`'s containment pre-filter).
-        let mut keep: Vec<SeqFeature> = non_dom.clone();
-        for (i, entry) in dom_list.iter().enumerate() {
-            keep.extend(entry.domain_features.iter().cloned());
-            if i == focus_idx {
-                keep.push(search_hit.clone());
-            }
-        }
-
-        let mut region = neighborhood_record(rec, &slice, &keep);
+        let (before, after) = base.split_at(hit_position[focus_idx]);
+        let keep = before
+            .iter()
+            .copied()
+            .chain(std::iter::once(search_hit))
+            .chain(after.iter().copied());
+        let mut region = neighborhood_record(rec, &slice, keep);
 
         let strand = slice.overall_strand;
         let flip = !normalize_direction && strand == -1;
@@ -1308,9 +1310,14 @@ pub(crate) fn reverse_complement_record(rec: &SeqRecord) -> SeqRecord {
         .collect();
     features.sort_by_key(|f| f.location.start());
     SeqRecord {
+        id: rec.id.clone(),
+        name: rec.name.clone(),
+        description: rec.description.clone(),
         seq,
+        molecule_type: rec.molecule_type.clone(),
+        topology: rec.topology,
+        annotations: rec.annotations.clone(),
         features,
-        ..rec.clone()
     }
 }
 

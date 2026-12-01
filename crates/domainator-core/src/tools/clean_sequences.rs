@@ -88,11 +88,14 @@ fn deduplicate_name(name: &str, seen: &mut HashMap<String, usize>) -> String {
 /// by `-start`, annotations pruned as in every slice, topology linear.
 fn slice_linear(rec: &SeqRecord, start_idx: usize, end_idx: usize) -> SeqRecord {
     SeqRecord {
+        id: rec.id.clone(),
+        name: rec.name.clone(),
+        description: rec.description.clone(),
         seq: rec.seq[start_idx..end_idx].to_vec(),
-        features: slice_linear_features(rec, start_idx as i64, end_idx as i64),
-        annotations: slice_annotations(rec),
+        molecule_type: rec.molecule_type.clone(),
         topology: Topology::Linear,
-        ..rec.clone()
+        annotations: slice_annotations(rec),
+        features: slice_linear_features(rec, start_idx as i64, end_idx as i64),
     }
 }
 

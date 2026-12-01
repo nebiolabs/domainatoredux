@@ -2,10 +2,13 @@ use std::io::Write;
 
 use anyhow::{Context, Result};
 use domainator_config::args::PlotContigsArgs;
-use domainator_core::tools::plot_contigs::{plot_contigs_data, PlotContigsOptions, DEFAULT_TYPES};
+use domainator_core::tools::plot_contigs::{
+    plot_contigs_data_stream, PlotContigsOptions, DEFAULT_TYPES,
+};
 use domainator_core::tools::report_html::{render_report, Encoding, PLOT_CONTIGS_SHELL};
 
-use super::{load_seq_inputs, usage_error};
+use super::usage_error;
+use crate::input::{InputMode, SeqInputs};
 use crate::output::Output;
 
 pub fn run(args: &PlotContigsArgs) -> Result<()> {
@@ -27,7 +30,6 @@ pub fn run(args: &PlotContigsArgs) -> Result<()> {
         .map(|path| std::fs::read_to_string(path).with_context(|| format!("reading {path}")))
         .collect::<Result<Vec<_>>>()?;
 
-    let records = load_seq_inputs(&args.input)?;
     let opts = PlotContigsOptions {
         types: args
             .types
@@ -41,7 +43,8 @@ pub fn run(args: &PlotContigsArgs) -> Result<()> {
         color_table,
         palette_offset: args.palette_offset,
     };
-    let data = plot_contigs_data(&records, &opts, &metadata)?;
+    let records = SeqInputs::new(&args.input, InputMode::DETECT);
+    let data = plot_contigs_data_stream(records, &opts, &metadata)?;
     let mut out = Output::create(&args.html_out)?;
     out.write_all(
         render_report(

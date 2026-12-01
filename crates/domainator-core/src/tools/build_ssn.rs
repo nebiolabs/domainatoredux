@@ -14,8 +14,8 @@ use crate::matrix::cytoscape::{Cell, ColType, NodeTable};
 use crate::matrix::mst_knn::check_sparsify_data_type;
 use crate::matrix::ssn::{mst_knn_edge_list, MaxTree, MERGE_IMPACT_MIN_CHILD};
 use crate::matrix::{
-    balanced_row_ranges, csr_index, csr_rows_sorted, for_each_lower_pair, require_similarity,
-    DataMatrix, Storage,
+    balanced_row_ranges, csr_index, csr_row, csr_rows_sorted, for_each_lower_pair,
+    require_similarity, sorted_csr_rows, DataMatrix, Storage,
 };
 use crate::tools::node_table::{read_node_table, resolve_colors, ColorOptions, LeadingColumn};
 use crate::tools::ssn_bundle::ssn_view;
@@ -103,43 +103,65 @@ pub struct BuildSsnResult {
     pub bundle: Option<Value>,
 }
 
+/// `m` restricted to the rows (and the same columns) whose labels are in `subset`, in
+/// their original order; all of `m` when there is no subset. The storage is kept: a
+/// sparse matrix's subset is sparse, never densified (8 bytes a cell of the full
+/// matrix).
 pub fn subset_matrix(m: &DataMatrix, subset: &Option<HashSet<String>>) -> DataMatrix {
-    let subset = match subset {
-        Some(s) => s,
-        None => {
-            return DataMatrix {
-                rows: m.rows.clone(),
-                cols: m.cols.clone(),
-                row_lengths: m.row_lengths.clone(),
-                col_lengths: m.col_lengths.clone(),
-                data_type: m.data_type.clone(),
-                storage: Storage::Dense(m.densify()),
-            }
-        }
+    let keep: Vec<usize> = match subset {
+        Some(s) => (0..m.nrows()).filter(|&i| s.contains(&m.rows[i])).collect(),
+        None => (0..m.nrows()).collect(),
     };
-    let keep: Vec<usize> = (0..m.nrows())
-        .filter(|&i| subset.contains(&m.rows[i]))
-        .collect();
-    let dense = m.densify();
-    let nc = m.ncols();
-    let mut sub = Vec::with_capacity(keep.len() * keep.len());
-    for &r in &keep {
-        for &c in &keep {
-            sub.push(dense[r * nc + c]);
-        }
-    }
-    let names: Vec<String> = keep.iter().map(|&i| m.rows[i].clone()).collect();
-    let row_lengths = m
+    let row_lengths: Option<Vec<i64>> = m
         .row_lengths
         .as_ref()
         .map(|v| keep.iter().map(|&i| v[i]).collect());
+    let storage = match &m.storage {
+        Storage::Dense(dense) => {
+            let nc = m.ncols();
+            let mut sub = Vec::with_capacity(keep.len() * keep.len());
+            for &r in &keep {
+                for &c in &keep {
+                    sub.push(dense[r * nc + c]);
+                }
+            }
+            Storage::Dense(sub)
+        }
+        Storage::Sparse {
+            values,
+            indices,
+            indptr,
+        } => {
+            // Old column -> new column, for the kept ones.
+            let mut new_index: Vec<Option<i32>> = vec![None; m.ncols()];
+            for (new, &old) in keep.iter().enumerate() {
+                new_index[old] = Some(i32::try_from(new).expect("CSR index fits i32"));
+            }
+            let (mut vals, mut idx, mut ptr) = (Vec::new(), Vec::new(), vec![0i32]);
+            for &r in &keep {
+                for k in csr_row(indptr, r) {
+                    if let Some(c) = new_index[csr_index(indices[k])] {
+                        vals.push(values[k]);
+                        idx.push(c);
+                    }
+                }
+                ptr.push(i32::try_from(vals.len()).expect("CSR index fits i32"));
+            }
+            Storage::Sparse {
+                values: vals,
+                indices: idx,
+                indptr: ptr,
+            }
+        }
+    };
+    let names: Vec<String> = keep.iter().map(|&i| m.rows[i].clone()).collect();
     DataMatrix {
         rows: names.clone(),
         cols: names,
         row_lengths: row_lengths.clone(),
         col_lengths: row_lengths,
         data_type: m.data_type.clone(),
-        storage: Storage::Dense(sub),
+        storage,
     }
 }
 
@@ -213,8 +235,9 @@ fn cluster_from_tree(tree: &MaxTree, lb: f64) -> Vec<i64> {
 /// Visit every pair `(hi, lo)`, `hi > lo`, with at least one side stored in a sparse
 /// matrix, in the dense scan's order (`hi` ascending, then `lo` ascending), as
 /// `(hi, lo, M[hi, lo], M[lo, hi])` with an unstored side read as `0.0` — what the dense
-/// copy would hold. Returns `false`, having visited nothing, when the matrix is dense or
-/// a row's columns are not strictly increasing.
+/// copy would hold. Returns `false`, having visited nothing, when the matrix is dense. A
+/// matrix whose rows are not strictly increasing is read from a sorted copy
+/// ([`sorted_csr_rows`]).
 ///
 /// Every pair *not* visited reads `(0.0, 0.0)`, so a caller whose rule rejects that pair
 /// (any `lb >= 0` cut) gets exactly the dense scan without the `n x n` copy.
@@ -228,9 +251,19 @@ fn for_each_stored_pair(m: &DataMatrix, mut f: impl FnMut(usize, usize, f64, f64
         return false;
     };
     let n = m.nrows();
-    if !csr_rows_sorted(n, indices, indptr) {
-        return false;
-    }
+    // A loaded file is not guaranteed canonical; sort a copy rather than fall back to
+    // the dense scan's n x n copy.
+    let sorted;
+    let (values, indices, indptr) = if csr_rows_sorted(n, indices, indptr) {
+        (values.as_slice(), indices.as_slice(), indptr.as_slice())
+    } else {
+        sorted = sorted_csr_rows(n, values, indices, indptr);
+        (
+            sorted.0.as_slice(),
+            sorted.1.as_slice(),
+            sorted.2.as_slice(),
+        )
+    };
     // In ascending ranges, so in the dense scan's order; a range at a time keeps the
     // transposed slice small.
     for rows in balanced_row_ranges(n, |r| csr_index(indptr[r])) {
@@ -599,6 +632,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A subset of a sparse matrix stays sparse and builds the network its dense
+    /// subset builds; so does a matrix whose stored rows are out of column order.
+    #[test]
+    fn sparse_subsets_and_unsorted_rows_build_the_dense_network() {
+        let n = 16;
+        let d = cells(7, n);
+        let dense = matrix(n, Storage::Dense(d.clone()));
+        let csr = matrix(n, sparse(n, &d));
+        let keep: HashSet<String> = dense.rows.iter().step_by(3).cloned().collect();
+        for threshold in [0.0, 1.5] {
+            let opts = BuildSsnOptions {
+                threshold,
+                cluster: true,
+                subset_labels: Some(keep.clone()),
+                ..BuildSsnOptions::default()
+            };
+            assert_eq!(outcome(&csr, &opts), outcome(&dense, &opts), "{threshold}");
+        }
+        let sub = subset_matrix(&csr, &Some(keep));
+        assert!(matches!(sub.storage, Storage::Sparse { .. }));
+
+        // Reverse every row's stored entries.
+        let Storage::Sparse {
+            mut values,
+            mut indices,
+            indptr,
+        } = sparse(n, &d)
+        else {
+            unreachable!()
+        };
+        for r in 0..n {
+            let row = csr_row(&indptr, r);
+            values[row.clone()].reverse();
+            indices[row].reverse();
+        }
+        let unsorted = matrix(
+            n,
+            Storage::Sparse {
+                values,
+                indices,
+                indptr,
+            },
+        );
+        let opts = BuildSsnOptions {
+            cluster: true,
+            ..BuildSsnOptions::default()
+        };
+        assert_eq!(outcome(&unsorted, &opts), outcome(&dense, &opts));
     }
 
     /// `skip_edges` drops the edge list and nothing else, except where clustering reads it.

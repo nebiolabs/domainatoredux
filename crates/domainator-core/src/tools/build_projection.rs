@@ -119,7 +119,12 @@ pub fn parse_keyword_args(
 /// dense one (`PCA`): fewer than half its cells hold a value.
 pub fn is_sparse(matrix: &DataMatrix) -> bool {
     let size = matrix.nrows() * matrix.ncols();
-    let nnz = matrix.densify().iter().filter(|&&v| v != 0.0).count();
+    // Counted in place: a densified copy of a sparse matrix is 8 bytes a cell.
+    let values = match &matrix.storage {
+        crate::matrix::Storage::Dense(values) => values,
+        crate::matrix::Storage::Sparse { values, .. } => values,
+    };
+    let nnz = values.iter().filter(|&&v| v != 0.0).count();
     (nnz as f64) < DENSE_PROJECTION_MIN_FILL * size as f64
 }
 

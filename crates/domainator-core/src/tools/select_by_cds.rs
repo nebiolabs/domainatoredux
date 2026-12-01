@@ -150,10 +150,21 @@ fn select_one(
     let dom_list: Vec<DomainatorCds> = paired.iter().map(|(d, _)| d.clone()).collect();
     let nb_list: Vec<Cds> = paired.into_iter().map(|(_, nb)| nb).collect();
 
-    let non_dom: Vec<SeqFeature> = get_non_domainator_features(rec)
+    // Features of every region: non-Domainator features, and every CDS's Domainator
+    // domains and Domain_Search feature. `slice_record` truncates what the region cuts
+    // and drops the cut hit features (upstream `8bf3c42` removed the containment
+    // pre-filter here). Built once per contig: a copy per selected CDS is quadratic in
+    // a genome's CDSs, every `/translation` included.
+    let mut features: Vec<SeqFeature> = get_non_domainator_features(rec)
         .into_iter()
         .cloned()
         .collect();
+    for c in &dom_list {
+        features.extend(c.domain_features.iter().cloned());
+        if let Some(sf) = &c.domain_search_feature {
+            features.push(sf.clone());
+        }
+    }
 
     let mut out: Vec<Region> = Vec::new();
     let mut selected_slices: Vec<SliceLoc> = Vec::new();
@@ -221,18 +232,6 @@ fn select_one(
         }
 
         let slice = cds_neighborhood(rec_len, circular, &nb_list, focus_index, opts.range, None);
-
-        // Features: non-Domainator features, and every CDS's Domainator domains and
-        // Domain_Search feature. `slice_record` truncates what the region cuts and
-        // drops the cut hit features (upstream `8bf3c42` removed the containment
-        // pre-filter here).
-        let mut features: Vec<SeqFeature> = non_dom.clone();
-        for c in &dom_list {
-            features.extend(c.domain_features.iter().cloned());
-            if let Some(sf) = &c.domain_search_feature {
-                features.push(sf.clone());
-            }
-        }
 
         let mut region = neighborhood_record(rec, &slice, &features);
 

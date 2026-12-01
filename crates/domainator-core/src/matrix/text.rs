@@ -5,7 +5,7 @@
 
 use std::io::{self, Write};
 
-use super::DataMatrix;
+use super::{csr_index, csr_row, DataMatrix, Storage};
 
 /// Format `x` like NumPy/Python `str(np.float64(x))`, which is Python's `repr`: the
 /// shortest round-trip digits, positional with a decimal point (`410` -> `410.0`) when
@@ -106,10 +106,10 @@ pub fn write_dense_text(path: &str, m: &DataMatrix) -> io::Result<()> {
     write_dense_text_to(&mut io::BufWriter::new(file), m)
 }
 
-/// [`write_dense_text`] to any writer.
+/// [`write_dense_text`] to any writer. A sparse matrix is expanded one row at a time,
+/// never as a whole: the text is `n²` cells either way, but memory need not be.
 pub fn write_dense_text_to(w: &mut impl Write, m: &DataMatrix) -> io::Result<()> {
     let (nr, nc) = (m.nrows(), m.ncols());
-    let dense = m.densify();
 
     // Header: empty first cell, then column labels.
     w.write_all(b"\t")?;
@@ -118,17 +118,70 @@ pub fn write_dense_text_to(w: &mut impl Write, m: &DataMatrix) -> io::Result<()>
 
     // Upstream's bool matrices are int8, which numpy prints without a decimal point.
     let integers = m.is_integer_bool();
+    let zero = if integers {
+        "0".to_string()
+    } else {
+        py_float_str(0.0)
+    };
     let mut line = String::new();
+    let push_cell = |line: &mut String, v: f64| {
+        line.push('\t');
+        if v == 0.0 && v.is_sign_positive() {
+            line.push_str(&zero);
+        } else if integers {
+            line.push(if v == 1.0 { '1' } else { '0' });
+        } else {
+            line.push_str(&py_float_str(v));
+        }
+    };
     for r in 0..nr {
         line.clear();
         line.push_str(&m.rows[r]);
-        for c in 0..nc {
-            line.push('\t');
-            let v = dense[r * nc + c];
-            if integers {
-                line.push(if v == 1.0 { '1' } else { '0' });
-            } else {
-                line.push_str(&py_float_str(v));
+        match &m.storage {
+            Storage::Dense(d) => {
+                for &v in &d[r * nc..(r + 1) * nc] {
+                    push_cell(&mut line, v);
+                }
+            }
+            Storage::Sparse {
+                values,
+                indices,
+                indptr,
+            } => {
+                // Canonical CSR has sorted, unique columns; anything else is expanded
+                // into a dense row, as `densify` does (the last value wins).
+                let row = csr_row(indptr, r);
+                let mut next = 0usize;
+                let sorted = row.clone().all(|k| {
+                    let c = csr_index(indices[k]);
+                    let ok = c >= next;
+                    next = c + 1;
+                    ok
+                });
+                if sorted {
+                    let mut c = 0usize;
+                    for k in row {
+                        let col = csr_index(indices[k]);
+                        while c < col {
+                            push_cell(&mut line, 0.0);
+                            c += 1;
+                        }
+                        push_cell(&mut line, values[k]);
+                        c += 1;
+                    }
+                    while c < nc {
+                        push_cell(&mut line, 0.0);
+                        c += 1;
+                    }
+                } else {
+                    let mut dense = vec![0.0; nc];
+                    for k in row {
+                        dense[csr_index(indices[k])] = values[k];
+                    }
+                    for v in dense {
+                        push_cell(&mut line, v);
+                    }
+                }
             }
         }
         line.push('\n');
@@ -140,6 +193,60 @@ pub fn write_dense_text_to(w: &mut impl Write, m: &DataMatrix) -> io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sparse matrix writes the same text as its dense copy, row by row, and the
+    /// size estimate (which never densifies) matches the bytes; bool matrices too.
+    #[test]
+    fn sparse_writes_like_dense() {
+        for (data_type, cells) in [
+            ("score", [0.0, 2.5, 0.0, -1.0, 0.0, 0.0, 1e-7, 0.0, 3.0]),
+            ("bool", [0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0]),
+        ] {
+            let names: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+            let dense = DataMatrix {
+                rows: names.clone(),
+                cols: names,
+                row_lengths: None,
+                col_lengths: None,
+                data_type: data_type.into(),
+                storage: Storage::Dense(cells.to_vec()),
+            };
+            let (mut values, mut indices, mut indptr) = (Vec::new(), Vec::new(), vec![0]);
+            for r in 0..3 {
+                for c in 0..3 {
+                    if cells[r * 3 + c] != 0.0 {
+                        values.push(cells[r * 3 + c]);
+                        indices.push(c as i32);
+                    }
+                }
+                indptr.push(values.len() as i32);
+            }
+            let sparse = DataMatrix {
+                storage: Storage::Sparse {
+                    values,
+                    indices,
+                    indptr,
+                },
+                ..dense.to_dense()
+            };
+            let text = |m: &DataMatrix| {
+                let mut out = Vec::new();
+                write_dense_text_to(&mut out, m).unwrap();
+                String::from_utf8(out).unwrap()
+            };
+            assert_eq!(text(&sparse), text(&dense), "{data_type}");
+            if data_type == "score" {
+                assert_eq!(
+                    crate::matrix::estimate::estimate_dense_text_size(&sparse),
+                    text(&dense).len() as u64
+                );
+                assert_eq!(
+                    text(&dense),
+                    "\ta\tb\tc\na\t0.0\t2.5\t0.0\nb\t-1.0\t0.0\t0.0\nc\t1e-07\t0.0\t3.0\n"
+                );
+            }
+        }
+    }
 
     #[test]
     fn py_float_str_formatting() {

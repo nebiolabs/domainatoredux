@@ -8,6 +8,50 @@ parity with. How versions are assigned: `docs/development.md`, "Versioning and r
 
 ### Fixed
 
+- **`summary_report` no longer needs memory quadratic in distinct domain names.** It
+  built a dense domain × domain co-occurrence matrix on every run, even when neither
+  `--co_occurrence_count_out` nor `--co_occurrence_fraction_out` asked for it: 5 GB at
+  25k names, which multi-database annotation of a metagenome reaches. The counts are
+  now kept sparse, domain names are stored once, and the matrix outputs are written a
+  row at a time. On a 635 MB annotated GenBank file with 22.7k distinct names, peak
+  memory fell from 7.7 GB to 0.65 GB (64 s to 10 s), and with both matrix outputs from
+  17.8 GB to 0.63 GB (221 s to 23 s). Every output is byte-identical to before.
+- **`--mode bool|norm_score|row_norm_score|efi_score` keeps a sparse matrix sparse.**
+  `transform_matrix`, `seq_dist`, `kmer_dist` and `structure_dist` turned the matrix
+  into a dense n × n array to apply these modes, even after `--mst`/`--knn` had pruned
+  it: 80 GB at 10⁵ labels, for a file that is then written sparse again. Like
+  upstream, they now change only the stored values; only the distance modes
+  (`score_dist`, `efi_score_dist`) produce a dense matrix. Two small differences from
+  before, both now as upstream has them: a row or column with no positive score stays
+  empty under `norm_score`/`row_norm_score` instead of being filled with `nan`, and
+  `efi_score` adds the two length terms before subtracting them, so a symmetric
+  matrix gives an exactly symmetric result.
+- **Fewer quadratic loops on large inputs.**
+  - `compare_contigs` compares each contig only with the contigs that share a domain
+    (or domain pair) with it, instead of with every contig. Without `--genbank_out`,
+    it keeps only each record's domain annotations as it reads them, dropping the
+    sequence and every other feature.
+  - `select_by_cds` and `domain_search` build a contig's feature list once, instead
+    of copying every feature (translations included) once per selected CDS.
+  - `color_genbank` looks colors up by hash instead of scanning the table once per
+    feature.
+  - `deduplicate_genbank --algorithm diamond` checks cluster membership by hash
+    instead of scanning the cluster.
+  - `plot_contigs --color_by` collects the distinct values by hash.
+  - `plot_contigs` reads records one at a time and keeps only what the page draws.
+- **Less copying of large matrices and records.**
+  - A sparse matrix is written as `--dense_text` one row at a time, and the
+    `--max_output_gb` check sizes it without making a dense copy.
+  - `build_ssn --subset` keeps a sparse matrix sparse.
+  - `build_ssn` no longer makes a dense copy of a sparse matrix whose stored rows are
+    out of column order.
+  - `build_tree` holds one dense copy of the matrix instead of up to four.
+  - `build_projection` counts a matrix's nonzero cells without densifying it.
+  - `enum_report --by contig`, and `--by cds` on proteins, no longer copy each
+    record.
+  - `trim_contigs` passes an untouched record through without copying it.
+  - `trim_contigs` and `clean_sequences --strip` no longer copy the whole record to
+    slice it.
 - **Matrices with more than 65,535 labels can be read back.** Every tool that writes an
   `.hdf5` matrix (`transform_matrix`, `seq_dist`, `kmer_dist`, `structure_dist`,
   `compare_contigs`, ...) wrote a file whose row and column labels neither

@@ -12,7 +12,7 @@
 //! (`hash`) or the cluster centroid the tool reports (external backends).
 //! Output is always emitted in input order (representatives only).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -442,8 +442,11 @@ fn run_diamond(
 }
 
 fn parse_diamond_tsv(path: &Path) -> Result<Vec<(String, Vec<String>)>, String> {
-    let mut order: Vec<String> = Vec::new();
-    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    // Clusters in first-seen order, each with its members in first-seen order and a
+    // set of them: checking a member against the list is quadratic in cluster size,
+    // and near-identical inputs make clusters of 10^5.
+    let mut clusters: Vec<(String, Vec<String>, HashSet<String>)> = Vec::new();
+    let mut by_rep: HashMap<String, usize> = HashMap::new();
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     for line in std::io::BufReader::new(file).lines() {
         let line = line.map_err(|e| e.to_string())?;
@@ -451,32 +454,36 @@ fn parse_diamond_tsv(path: &Path) -> Result<Vec<(String, Vec<String>)>, String> 
         if line.is_empty() {
             continue;
         }
-        let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() < 2 {
+        let mut parts = line.split('\t');
+        let (Some(rep), Some(member)) = (parts.next(), parts.next()) else {
             continue;
-        }
-        let (rep, member) = (parts[0], parts[1]);
+        };
         if rep.eq_ignore_ascii_case("representative") && member.eq_ignore_ascii_case("member") {
             continue;
         }
-        let entry = map.entry(rep.to_string()).or_insert_with(|| {
-            order.push(rep.to_string());
-            Vec::new()
-        });
-        if !entry.contains(&member.to_string()) {
-            entry.push(member.to_string());
+        let i = match by_rep.get(rep) {
+            Some(&i) => i,
+            None => {
+                by_rep.insert(rep.to_string(), clusters.len());
+                clusters.push((rep.to_string(), Vec::new(), HashSet::new()));
+                clusters.len() - 1
+            }
+        };
+        let (_, members, seen) = &mut clusters[i];
+        if !seen.contains(member) {
+            seen.insert(member.to_string());
+            members.push(member.to_string());
         }
     }
     // Ensure each representative is a member of its own cluster.
-    for rep in &order {
-        let mem = map.get_mut(rep).unwrap();
-        if !mem.contains(rep) {
-            mem.insert(0, rep.clone());
-        }
-    }
-    Ok(order
+    Ok(clusters
         .into_iter()
-        .map(|r| (r.clone(), map.remove(&r).unwrap()))
+        .map(|(rep, mut members, seen)| {
+            if !seen.contains(&rep) {
+                members.insert(0, rep.clone());
+            }
+            (rep, members)
+        })
         .collect())
 }
 

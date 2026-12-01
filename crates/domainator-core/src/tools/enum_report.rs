@@ -2,6 +2,7 @@
 //! (or FASTA) file as TSV, NDJSON or an HTML table. Faithful port of
 //! `domainator.enum_report`.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -714,7 +715,8 @@ fn process_record(
     targets: &mut Vec<RowTarget>,
 ) {
     let contig_name = rec.id.clone();
-    let mut sub_recs: Vec<SeqRecord> = Vec::new();
+    // The record itself where a row covers all of it (no copy), else a slice.
+    let mut sub_recs: Vec<Cow<'_, SeqRecord>> = Vec::new();
     // The feature each sub-record came from, parallel to `sub_recs`.
     let mut feature_indices: Vec<Option<usize>> = Vec::new();
     let mut locs: Vec<Location> = Vec::new();
@@ -724,7 +726,7 @@ fn process_record(
     let mut contig_partial_count = 0i64;
 
     if by == By::Contig {
-        sub_recs.push(rec.clone());
+        sub_recs.push(Cow::Borrowed(rec));
         feature_indices.push(None);
         locs.push(Location::range(0, rec.seq.len() as i64, 1));
         if rec.is_protein() {
@@ -740,7 +742,7 @@ fn process_record(
                 .count() as i64;
         }
     } else {
-        let sources: Vec<SeqFeature> = get_sources(rec).into_iter().cloned().collect();
+        let sources: Vec<&SeqFeature> = get_sources(rec);
         if !rec.is_protein() {
             let mut cdss =
                 DomainatorCds::list_from_contig(rec, None, f64::NEG_INFINITY, false, None, true);
@@ -750,11 +752,13 @@ fn process_record(
                     if cds.is_nucleic_acid {
                         continue;
                     }
-                    let mut keep = sources.clone();
-                    keep.push(cds.feature.clone());
-                    keep.extend(cds.domain_features.iter().cloned());
+                    let keep = sources
+                        .iter()
+                        .copied()
+                        .chain(std::iter::once(&cds.feature))
+                        .chain(cds.domain_features.iter());
                     let slice = slice_loc_from(&cds.feature.location);
-                    sub_recs.push(slice_record(rec, &slice, &keep));
+                    sub_recs.push(Cow::Owned(slice_record(rec, &slice, keep)));
                     feature_indices.push(cds.feature_index);
                     locs.push(cds.feature.location.clone());
                     cds_names.push(cds.name.clone());
@@ -762,10 +766,9 @@ fn process_record(
                 } else {
                     for (domain, &fi) in cds.domain_features.iter().zip(&cds.domain_feature_indices)
                     {
-                        let mut keep = sources.clone();
-                        keep.push(domain.clone());
+                        let keep = sources.iter().copied().chain(std::iter::once(domain));
                         let slice = slice_loc_from(&domain.location);
-                        sub_recs.push(slice_record(rec, &slice, &keep));
+                        sub_recs.push(Cow::Owned(slice_record(rec, &slice, keep)));
                         feature_indices.push(Some(fi));
                         locs.push(domain.location.clone());
                         cds_names.push(cds.name.clone());
@@ -777,7 +780,7 @@ fn process_record(
         } else {
             // protein
             if by == By::Cds {
-                sub_recs.push(rec.clone());
+                sub_recs.push(Cow::Borrowed(rec));
                 feature_indices.push(None);
                 cds_names.push(" ".to_string());
                 locs.push(Location::range(0, rec.seq.len() as i64, 1));
@@ -785,10 +788,9 @@ fn process_record(
             } else {
                 for (fi, f) in rec.features.iter().enumerate() {
                     if f.kind == DOMAIN_FEATURE_NAME {
-                        let mut keep = sources.clone();
-                        keep.push(f.clone());
+                        let keep = sources.iter().copied().chain(std::iter::once(f));
                         let slice = slice_loc_from(&f.location);
-                        sub_recs.push(slice_record(rec, &slice, &keep));
+                        sub_recs.push(Cow::Owned(slice_record(rec, &slice, keep)));
                         feature_indices.push(Some(fi));
                         cds_names.push(" ".to_string());
                         domain_names.push(f.get_first("name").unwrap_or("").to_string());
