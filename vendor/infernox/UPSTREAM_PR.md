@@ -1,6 +1,6 @@
 # Drafts for necoli1822/infernox
 
-These are three separate submissions. Nothing has been sent yet. Each patch is described in
+These are four separate submissions. Nothing has been sent yet. Each patch is described in
 `PATCHES.md`, and the code is in this directory (diff against the published 0.2.0).
 
 ---
@@ -136,3 +136,42 @@ S16-Flavobacteria, mir-7616, plasmodium_snoR26, psm_mec_RNA and snoPyro_CD. With
 they match C in hits, scores and the whole statistics block. That holds with default
 options and with `--toponly --notrunc`, `--nonull3` and `--F1 0.5`. Together with PR 1,
 all 48 families that differed on this phage now match C.
+
+---
+
+## PR 4: truncated hit check reads another model's emit map (index panic)
+
+**Title:** cm_dpsearch_trunc: pass the scanned CM's emit map to allow_truncation
+
+`allow_truncation` (C `cm_hit_AllowTruncation`) needs the emit map of the model being
+searched (C `cm->emap`). `cm_emap_lpos`/`cm_emap_rpos` take it from a `thread_local!`
+cache, `EMAP_CACHE`, that is rebuilt only when `cm.m` changes. Two models with the same
+number of states can have different numbers of nodes, and the map is indexed by node. So
+when one worker thread searches model B after model A with `A.m == B.m`, B reads A's map:
+an out-of-bounds panic if A has fewer nodes, otherwise A's consensus positions. Local
+mode doesn't use those positions; glocal (`-g`) uses them to decide which truncated hits
+to keep.
+
+**Reproduction.** Rfam 15.1, mir-5897 (RF03761: 256 states, 54 nodes) followed by
+SNORD19B (RF01183: 256 states, 83 nodes) in one `.cm` file, searched on one thread with
+truncated hits on (`notrunc: false`) against the first 300 bp of Vibrio phage
+ICP1_2006_D (HQ641348.1):
+
+```
+thread '<unnamed>' panicked at src/cm_dpsearch_trunc.rs:2438:35:
+index out of bounds: the len is 54 but the index is 56
+```
+
+With all of Rfam 15.1 against the whole 124 kb genome, every multithreaded run panicked
+the same way. C `cmsearch` reports no hits for either model on the 300 bp.
+
+**Change.** Remove the cache. `tr_cyk_scan_hb`, `ftr_inside_scan_hb` and `generic_tr_scan`
+each build `create_emit_map(cm)` once per call (linear in the node count, small next to
+the DP) and pass it through `report_hits_greedily` to `allow_truncation`. No public
+signature changes. Passing the map that `cm_search.rs` already builds for
+`cp9_seq2bands_trunc` would avoid the rebuild, at the cost of a new parameter on the four
+public scanners; happy to do that instead.
+
+**Tested.** The two-model case above no longer panics and gives C's (empty) hit list, and
+in the other order each model now reads its own map. All of Rfam 15.1 on the whole
+genome completes.

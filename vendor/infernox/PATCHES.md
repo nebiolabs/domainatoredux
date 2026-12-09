@@ -1,8 +1,8 @@
 # domainatoredux local patches (not upstream)
 
 This directory is the published `infernox` 0.2.0 crate (crates.io), wired in through
-`[patch.crates-io]` in the workspace `Cargo.toml`. It carries three patches. The text
-meant for the infernox maintainers (three PRs) is in `UPSTREAM_PR.md`.
+`[patch.crates-io]` in the workspace `Cargo.toml`. It carries four patches. The text
+meant for the infernox maintainers (four PRs) is in `UPSTREAM_PR.md`.
 
 Check the result with `diff -r ~/.cargo/registry/src/*/infernox-0.2.0 vendor/infernox`
 (`PATCHES.md`, `UPSTREAM_PR.md` and `ISSUE_hmmonly_score_precision.md` are ours). To drop
@@ -120,3 +120,38 @@ Measured on the 142 kb phage NC_023573.1 with Rfam 15.1 at `-Z 0.142094`:
   (DLEU2_4 1.4 vs 1.5, TtnuCD7 0.97 vs 0.98), as they did before this patch. The cause
   is HMM-only hit scores differing from C's by up to 5e-4 bits; not yet diagnosed, see
   `ISSUE_hmmonly_score_precision.md`.
+
+## 4. Truncated hit check: use the scanned model's own emit map (a crash fix)
+
+Hits in the truncated passes go through `allow_truncation` (C `cm_hit_AllowTruncation`,
+`cm_tophits.c:3053`), which reads the left and right consensus positions of the hit's
+root node from the model's emit map (C `cm->emap`). infernox 0.2.0 got the map from a
+per-thread cache (`EMAP_CACHE` in `src/cm_dpsearch_trunc.rs`) keyed on the state count
+`M` alone, while the map's arrays have one entry per node. When a thread searched a model
+after another with the same `M` but a different node count, it used the earlier model's
+map:
+
+- fewer nodes in the cached map: `index out of bounds` panic, which fails the whole
+  search (`domainatoredux domainate: error: ... infernal search with <db> failed`);
+- more nodes: the wrong model's positions, silently. In local mode (the default, and the
+  only mode domainatoredux uses) `allow_truncation` doesn't use them, so hits are
+  unaffected; with `-g` it decides which truncated hits are kept.
+
+Rfam 15.1 has 447 state counts shared by models with different node counts, so a search
+with all of Rfam can hit this whenever truncated passes produce candidates (near contig
+ends). Which pairs meet depends on how the thread pool assigns models.
+
+- `src/cm_dpsearch_trunc.rs`: the cache and its two accessors are gone. `tr_cyk_scan_hb`,
+  `ftr_inside_scan_hb` and `generic_tr_scan` build the scanned CM's emit map once
+  (`cp9::create_emit_map`, linear in the node count) and pass it through
+  `report_hits_greedily` to `allow_truncation`. The public signatures are unchanged.
+
+Found on Vibrio phage ICP1_2006_D (HQ641348.1, 124 kb) with all of Rfam 15.1: every run
+panicked with `the len is 54 but the index is 56`, SNORD19B (RF01183, 256 states,
+83 nodes) using mir-5897's map (RF03761, 256 states, 54 nodes). The same run also had
+mir-2822 using mir-3747's map without a panic. The two models alone, in that order and on
+one thread, reproduce it on the genome's first 300 bp, and in the other order give a
+stale map without a panic; neither model alone does. That is the
+`each_model_uses_its_own_emit_map` test (`crates/domainator-cli/tests/infernal_rfam.rs`,
+fixtures in `crates/domainator-cli/tests/data/`). C `cmsearch` reports no hits for either
+model on those 300 bp.

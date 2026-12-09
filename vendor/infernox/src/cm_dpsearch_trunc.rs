@@ -24,7 +24,7 @@ use crate::constants::{
     B_ST, BEGL_S, D_ST, E_ST, IL_ST, IR_ST, ML_ST, MP_ST, MR_ST, S_ST, BIF_B,
     MATP_ND, MATL_ND, MATR_ND,
 };
-use crate::cp9::{flogsum, ilogsum, score_correction_null3, CP9Bands, INFTY};
+use crate::cp9::{flogsum, ilogsum, score_correction_null3, CP9Bands, EmitMap, INFTY};
 use crate::cm_trunc::{
     TrPenalties, pty_idx_for_pass, TRMODE_J, TRMODE_L, TRMODE_R, TRMODE_T, TRMODE_UNKNOWN,
     PLI_PASS_STD_ANY,
@@ -291,6 +291,8 @@ pub fn tr_cyk_scan_hb(
     // C cm_dpsearch_trunc.c:2262/3384: (cm->flags & CMH_LOCAL_BEGIN) ? l_ptyAA : g_ptyAA.
     // `local` also selects the truncation-validity rules in allow_truncation().
     let pty: &[f32] = if local { &trp.l[pty_idx] } else { &trp.g[pty_idx] };
+    // This CM's emit map, for allow_truncation (C: cm->emap).
+    let emap = crate::cp9::create_emit_map(cm);
 
     // W = j0-i0+1 (C:1479). Only used to size act/bestr vectors.
     let ww = (j0 - i0 + 1) as usize;
@@ -981,7 +983,7 @@ pub fn tr_cyk_scan_hb(
         }
         // report hits greedily to tmp_hits (C ReportHitsGreedily branch)
         report_hits_greedily(
-            cm, pass_idx, local, j, hdmin[0][jp_v], hdmax[0][jp_v], &bestsc, &bestr, &bestmode,
+            cm, &emap, pass_idx, local, j, hdmin[0][jp_v], hdmax[0][jp_v], &bestsc, &bestr, &bestmode,
             ww, if do_null3 { Some(&act) } else { None }, i0, j0, cutoff, &mut tmp_hits,
         );
     }
@@ -1081,6 +1083,8 @@ pub fn ftr_inside_scan_hb(
     // C cm_dpsearch_trunc.c:3384: (cm->flags & CMH_LOCAL_BEGIN) ? l_ptyAA : g_ptyAA.
     // `local` also selects the truncation-validity rules in allow_truncation().
     let pty: &[f32] = if local { &trp.l[pty_idx] } else { &trp.g[pty_idx] };
+    // This CM's emit map, for allow_truncation (C: cm->emap).
+    let emap = crate::cp9::create_emit_map(cm);
 
     let ww = (j0 - i0 + 1) as usize;
 
@@ -1744,7 +1748,7 @@ pub fn ftr_inside_scan_hb(
         }
         // report hits greedily to tmp_hits (C ReportHitsGreedily branch)
         report_hits_greedily(
-            cm, pass_idx, local, j, hdmin[0][jp_v], hdmax[0][jp_v], &bestsc, &bestr, &bestmode,
+            cm, &emap, pass_idx, local, j, hdmin[0][jp_v], hdmax[0][jp_v], &bestsc, &bestr, &bestmode,
             ww, if do_null3 { Some(&act) } else { None }, i0, j0, cutoff, &mut tmp_hits,
         );
     }
@@ -1820,6 +1824,8 @@ fn generic_tr_scan<S: TrSr>(
     let w = w as usize;
 
     let (fill_l, fill_r, fill_t) = fill_from_pass_idx(pass_idx);
+    // This CM's emit map, for allow_truncation (C: cm->emap).
+    let emap = crate::cp9::create_emit_map(cm);
 
     // dmax source (only used for B-state k-band and dxcap when banded)
     let full_dmax: Vec<i32>;
@@ -2304,7 +2310,7 @@ fn generic_tr_scan<S: TrSr>(
 
         // report hits greedily (ReportHitsGreedily + AllowTruncation)
         report_hits_greedily(
-            cm, pass_idx, local, j, dn0, dx0, &bestsc, &bestr, &bestmode, w,
+            cm, &emap, pass_idx, local, j, dn0, dx0, &bestsc, &bestr, &bestmode, w,
             if do_null3 { Some(&act) } else { None }, i0, j0, cutoff, &mut tmp_hits,
         );
     }
@@ -2321,6 +2327,7 @@ fn generic_tr_scan<S: TrSr>(
 #[allow(clippy::too_many_arguments)]
 fn report_hits_greedily(
     cm: &CM,
+    emap: &EmitMap,
     pass_idx: i32,
     local: bool,
     j: i32,
@@ -2347,7 +2354,7 @@ fn report_hits_greedily(
         let mut hit_sc = bestsc[d as usize];
         let mut bias = 0.0f32;
         if hit_sc > max_reported && hit_sc >= cutoff && not_impossible_f(hit_sc) {
-            let mut do_report = allow_truncation(cm, pass_idx, local, i as i64, j as i64, i0 as i64, j0 as i64, mode, bestr[d as usize]);
+            let mut do_report = allow_truncation(cm, emap, pass_idx, local, i as i64, j as i64, i0 as i64, j0 as i64, mode, bestr[d as usize]);
             if do_report {
                 if let Some(act) = act {
                     let ip = (i - i0 + 1) as usize;
@@ -2371,10 +2378,14 @@ fn report_hits_greedily(
     }
 }
 
-/// C `cm_hit_AllowTruncation` (cm_tophits.c:3053).
+/// C `cm_hit_AllowTruncation` (cm_tophits.c:3053). `emap` must be `cm`'s own emit map;
+/// each scanner builds it once. (A per-thread cache keyed on the state count alone used
+/// to supply it, so a model reused the map of an earlier one with the same `M` but other
+/// nodes: a wrong map, or an index panic when it had fewer nodes. domainatoredux patch 4.)
 #[allow(clippy::too_many_arguments)]
 fn allow_truncation(
     cm: &CM,
+    emap: &EmitMap,
     pass_idx: i32,
     local: bool,
     start: i64,
@@ -2395,14 +2406,14 @@ fn allow_truncation(
     let nd = cm.ndidx[b as usize] as usize;
     let ndt = cm.ndtype[nd] as i32;
     let lpos = if ndt == MATP_ND || ndt == MATL_ND {
-        cm_emap_lpos(cm, nd)
+        emap.lpos[nd]
     } else {
-        cm_emap_lpos(cm, nd) + 1
+        emap.lpos[nd] + 1
     };
     let rpos = if ndt == MATP_ND || ndt == MATR_ND {
-        cm_emap_rpos(cm, nd)
+        emap.rpos[nd]
     } else {
-        cm_emap_rpos(cm, nd) - 1
+        emap.rpos[nd] - 1
     };
     if local {
         match mode {
@@ -2419,34 +2430,6 @@ fn allow_truncation(
             _ => false,
         }
     }
-}
-
-// emap lpos/rpos accessors (built lazily onto the CM via cp9::create_emit_map).
-// We recompute here from the emit map stored on demand; to avoid recomputing per hit
-// the caller-side wiring passes an already-built emap through the CM's helper.
-thread_local! {
-    static EMAP_CACHE: std::cell::RefCell<Option<(usize, crate::cp9::EmitMap)>> =
-        const { std::cell::RefCell::new(None) };
-}
-fn cm_emap_lpos(cm: &CM, nd: usize) -> i32 {
-    EMAP_CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        let need = c.as_ref().map(|(m, _)| *m != cm.m as usize).unwrap_or(true);
-        if need {
-            *c = Some((cm.m as usize, crate::cp9::create_emit_map(cm)));
-        }
-        c.as_ref().unwrap().1.lpos[nd]
-    })
-}
-fn cm_emap_rpos(cm: &CM, nd: usize) -> i32 {
-    EMAP_CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        let need = c.as_ref().map(|(m, _)| *m != cm.m as usize).unwrap_or(true);
-        if need {
-            *c = Some((cm.m as usize, crate::cp9::create_emit_map(cm)));
-        }
-        c.as_ref().unwrap().1.rpos[nd]
-    })
 }
 
 #[inline]

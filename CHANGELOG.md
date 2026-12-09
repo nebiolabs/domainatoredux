@@ -8,6 +8,14 @@ parity with. How versions are assigned: `docs/development.md`, "Versioning and r
 
 ### Fixed
 
+- **`domainate` no longer crashes on some `.cm` searches.** The vendored infernox's
+  truncated-hit check read a per-thread copy of the model's emit map that was keyed on
+  the state count alone, so a model could pick up the map of an earlier model with the
+  same number of states but fewer nodes and panic (`index out of bounds`), failing the
+  whole run with `infernal search with <db> failed`. All of Rfam 15.1 against Vibrio
+  phage ICP1_2006_D failed this way on every run. Each scan now builds the model's own
+  map (`vendor/infernox/PATCHES.md`, patch 4). Hits are unchanged where it didn't crash:
+  the wrong map's values only matter in glocal mode, which `domainate` doesn't use.
 - **`summary_report` no longer needs memory quadratic in distinct domain names.** It
   built a dense domain × domain co-occurrence matrix on every run, even when neither
   `--co_occurrence_count_out` nor `--co_occurrence_fraction_out` asked for it: 5 GB at

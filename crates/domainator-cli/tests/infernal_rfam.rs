@@ -103,3 +103,42 @@ fn ssv_windows_break_ties_in_striped_order() {
         ])
     );
 }
+
+/// A model's truncated-hit check reads its emit map (C `cm->emap`). infernox 0.2.0 kept
+/// one per thread, keyed on the state count alone, so a model reused the map of an
+/// earlier one with the same `M` and different nodes: a wrong map, or an index panic
+/// that failed the whole search. `rfam_emap_collision.cm` is mir-5897 (RF03761, 256
+/// states, 54 nodes) then SNORD19B (RF01183, 256 states, 83 nodes). On one thread they
+/// are searched in that order, and SNORD19B's truncated pass on the first 300 bp of
+/// Vibrio phage ICP1_2006_D (HQ641348.1) indexed node 56 of mir-5897's map. These
+/// port-only fixtures are in `tests/data/`, outside the synced `test/data/`; C `cmsearch
+/// -Z 0.0003` reports no hits for either model.
+#[test]
+fn each_model_uses_its_own_emit_map() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let out = Command::new(env!("CARGO_BIN_EXE_domainatoredux"))
+        .args([
+            "domainate",
+            "-q",
+            "--alphabet",
+            "nucleotide",
+            "--cpu",
+            "1",
+            "-i",
+        ])
+        .arg(data.join("icp1_head_300.fna"))
+        .arg("-r")
+        .arg(data.join("rfam_emap_collision.cm"))
+        .args(["-o", "-", "--evalue", "10"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        domainator_hits(&String::from_utf8(out.stdout).unwrap()),
+        set(&[])
+    );
+}

@@ -544,10 +544,11 @@ pinned exactly (`infernox = "=0.2.0"`), because a release that changed one hit w
 annotations, so a bump is a re-verification: the sweep's infernal rows (the upstream ones
 plus the `extra:infernal_*` set, which cuts the CopA site so the truncated passes run) and
 the aarch64 check. It is also **vendored** (`vendor/infernox/`, a `[patch.crates-io]` path
-entry) for three patches (`vendor/infernox/PATCHES.md`): the option
-`FaithfulConfig::whole_sequence`, a fix to the HMM-only pipeline and a fix to the SSV
-filter's window definition (both below). A bump means re-applying whichever of them the
-new release lacks, or dropping the vendored copy once all three are upstream. All three
+entry) for four patches (`vendor/infernox/PATCHES.md`): the option
+`FaithfulConfig::whole_sequence`, a fix to the HMM-only pipeline, a fix to the SSV
+filter's window definition (both below) and a fix for a crash in the truncated hit check,
+which read another model's emit map. A bump means re-applying whichever of them the
+new release lacks, or dropping the vendored copy once all four are upstream. All four
 are drafted for necoli1822/infernox in `vendor/infernox/UPSTREAM_PR.md`, not yet sent.
 `search/infernal.rs` reproduces what `pyinfernal.cmsearch(cms, block)` does, which differs
 from the `cmsearch` command line and from infernox's library defaults:
