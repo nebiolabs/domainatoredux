@@ -174,7 +174,7 @@ impl<'a> HmmerComparer<'a> {
             "hmmer_compare",
         )
         .map_err(to_err)?;
-        let bg = Bg::new(&Alphabet::new(alphabet));
+        let bg = Bg::new(&Alphabet::new(alphabet).map_err(|e| to_err(e.to_string()))?);
         // Score each query against all references in parallel; `map` preserves query
         // order so output is identical regardless of thread count.
         let (references, aligned, opts) = (&self.references, self.aligned, self.opts);

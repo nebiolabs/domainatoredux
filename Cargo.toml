@@ -4,13 +4,13 @@ members = ["crates/*", "apps/genbank-summary/src-tauri", "apps/domainatoredux-gu
 exclude = ["wasm_apps/genbank-summary/wasm"]
 
 [workspace.package]
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 edition = "2021"
 license = "MIT"
 rust-version = "1.94"
 
 [workspace.dependencies]
-hmmer-pure-rs = "0.8"
+hmmer-pure-rs = { version = "0.10", default-features = false }
 # Exact pin: infernox is a byte-parity port of Infernal 1.1.5, and a release that changed
 # its hits would change `.cm` annotations, so a bump is a deliberate re-verification.
 infernox = "=0.2.0"
@@ -90,21 +90,15 @@ candle-core = { path = "vendor/candle-core" }
 # "Pinned dependency: `infernox`".
 infernox = { path = "vendor/infernox" }
 
-# TEMPORARY: hmmer-pure-rs pinned to a commit on our fork, pending an upstream
-# merge and a crates.io release.
+# TEMPORARY: hmmer-pure-rs pinned to a commit on the official repo's `main`, pending a
+# crates.io release of 0.10.
 #
-# The official repo's code does no SIMD on aarch64: the MSV/Viterbi/Forward
-# filters and domain definition fall back to generic DP, and nhmmer's long-target
-# filter does not exist there, so on Apple Silicon hmmsearch was ~25x slower,
-# about one domain in eight landed a few residues away from the x86/pyhmmer
-# envelope, and nucleotide searches found nothing. The fork commit runs the same
-# SSE kernels on aarch64 through a NEON implementation of the SSE2 intrinsics
-# (`hmmer_pure_rs::simd::sse`); ARM output is byte-identical to x86 under QEMU.
-# Branch seanrjohnson-neb/hmmer-pure-rs:aarch64-neon-pipeline, based on the
-# official `main` (0.8.0, which also carries henriksson-lab/hmmer-pure-rs#2, the
-# single-sequence nucleotide builder this pin previously existed for).
+# crates.io's newest is 0.8.1. `main` at this commit is 0.10.0, which carries the
+# aarch64 NEON kernels (henriksson-lab/hmmer-pure-rs#4: without them Apple Silicon falls
+# back to generic DP, ~25x slower hmmsearch, shifted envelopes and no nhmmer long-target
+# filter) plus the 0.9/0.10 work. `default-features = false` leaves out its `hmmer` CLI
+# (clap, socket2).
 #
-# Pinned to a commit, not a branch, so nothing moves under CI. Re-pin to the
-# upstream merge commit once the PR lands, then to a plain version requirement
-# once a release includes it -- see UPSTREAM.md, "Pinned dependency".
-hmmer-pure-rs = { git = "https://github.com/seanrjohnson-neb/hmmer-pure-rs", rev = "99daaca00025e1ee17331b6b359596a90f1e409d" }
+# Pinned to a commit, not a branch, so nothing moves under CI. Swap for a plain version
+# requirement once 0.10 is published -- see UPSTREAM.md, "Pinned dependency".
+hmmer-pure-rs = { git = "https://github.com/henriksson-lab/hmmer-pure-rs", rev = "6e157dcc38d059584953b320c88a5ab573ab3ee2" }

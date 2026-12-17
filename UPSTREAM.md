@@ -7,8 +7,17 @@ file records how far the port is caught up and how to advance it.
 
 ## Upstream pin
 
-- **Caught up to:** `3f2dc42` — *add dates to changelog* (2026-11-04; upstream
-  `__version__` 1.0.0-rc.3, one commit past tag `v1.0.0-rc.3`, on `main`).
+- **Caught up to:** `3047061` — *v.1.0.0-rc.4* (2026-12-17; upstream `__version__`
+  1.0.0-rc.4, tag `v1.0.0-rc.4`, on `main`).
+- **`e9ad233..3047061`** (release candidate 4), nothing to port: the release commit sets
+  `__version__` (`UPSTREAM_VERSION`, and so the regenerated viewer shell's
+  `domainatorVersion` and the manifest's `domainator_version`) and dates the changelog.
+- **`3f2dc42..e9ad233`**, nothing to port. `e9ad233` speeds up upstream's `matrix_report`
+  and maximum-spanning-tree `build_ssn` (a numba spanning-tree scan, a radix edge sort,
+  and an upper-triangle matrix left unmirrored unless a tool needs it); its changelog
+  says outputs are unchanged, and the sweep agrees. The port made the same kind of change
+  on its own side in 1.0.0-rc.4. The commit adds unit tests only (no `main([...])`
+  invocations, no fixtures).
 - **`0aa79fe..3f2dc42`** (release candidate 3), nothing left to port. `5954e2d` makes
   `overlay` give exact ends for a domain on a partial CDS (it used to copy a plus-strand
   CDS's `<` onto both ends) and makes `db_download` succeed with empty outputs when the
@@ -430,50 +439,48 @@ neighbor), and the port follows (`neighborhood::cds_range_members`);
 
 ## Pinned dependency: `hmmer-pure-rs`
 
-**`Cargo.toml` pins `hmmer-pure-rs` to a commit on our fork,
-[`seanrjohnson-neb/hmmer-pure-rs`](https://github.com/seanrjohnson-neb/hmmer-pure-rs/tree/aarch64-neon-pipeline)
-(`99daaca00025e1ee17331b6b359596a90f1e409d`), not a published crates.io release.** The
-commit is the official repo's `main` as of 2026-09-20 (`ef68ffe`, version 0.8.0) plus one
-change of ours that is waiting to go upstream. `deny.toml` allows the fork as a git source.
+**`Cargo.toml` pins `hmmer-pure-rs` to a commit on the official repo's `main`,
+[`henriksson-lab/hmmer-pure-rs@6e157dc`](https://github.com/henriksson-lab/hmmer-pure-rs/commit/6e157dcc38d059584953b320c88a5ab573ab3ee2)
+(2026-11-29, version 0.10.0), not a published crates.io release** (0.8.1 was the newest
+there on 2026-12-17). `deny.toml` allows the repo as a git source. It is used with
+`default-features = false`: 0.10 put its `hmmer` program behind a default `cli` feature,
+which would otherwise bring clap and socket2 in.
 
-Two fixes are in this pin, and the published 0.7.4 has neither:
+What the pin carries that we depend on:
 
-- **Single-sequence nucleotide models.** 0.7.4 hardcodes BLOSUM62 in
-  `build_single_seq_hmm`, so it panics on a 4-letter alphabet and cannot build a nucleotide
-  model from one sequence. `search/references.rs` used to work around that with a one-row
-  MSA, which is not what pyhmmer does (C's `p7_SingleBuilder`: a DNA1 score matrix plus the
-  nucleotide window length nhmmer's E-values are computed against), and eight parity
-  invocations diverged. Fixed in
-  [henriksson-lab/hmmer-pure-rs#2](https://github.com/henriksson-lab/hmmer-pure-rs/pull/2),
-  merged 2026-09-19 and part of `main`. With it our nucleotide hits match pyhmmer's
-  coordinates, scores and E-values exactly.
-- **aarch64 (Apple Silicon).** Every SIMD path in the crate was gated on `x86_64`. On ARM,
-  MSV/Viterbi/Forward and domain definition fell back to the generic DP (hmmsearch ~25x
-  slower), about one domain in eight landed a few residues away from the x86/pyhmmer
-  envelope, and nhmmer's long-target SSV filter did not exist, so nucleotide searches
-  found nothing (`search/nhmmer.rs` returned no hits there). The fork commit adds
-  `hmmer_pure_rs::simd::sse`: `std::arch::x86_64` on x86, and the same SSE2 intrinsics
-  implemented over NEON on aarch64, so ARM runs the same kernels in the same order.
-  Verified under QEMU: `domainate` output byte-identical to x86, and all 536 of the
-  crate's integration tests with the same outcome on both architectures. The PR branch is
-  `aarch64-neon-pipeline` on the fork (open the PR from there).
+- **Single-sequence nucleotide models**
+  ([henriksson-lab/hmmer-pure-rs#2](https://github.com/henriksson-lab/hmmer-pure-rs/pull/2),
+  in 0.8). 0.7.4 hardcoded BLOSUM62 in `build_single_seq_hmm`, so it could not build a
+  nucleotide model from one sequence; with C's `p7_SingleBuilder` port our nucleotide hits
+  match pyhmmer's coordinates, scores and E-values exactly.
+- **aarch64 (Apple Silicon)**
+  ([henriksson-lab/hmmer-pure-rs#4](https://github.com/henriksson-lab/hmmer-pure-rs/pull/4),
+  merged 2026-11-14). `hmmer_pure_rs::simd::sse` is `std::arch::x86_64` on x86 and the same
+  SSE2 intrinsics over NEON on aarch64, so ARM runs the same kernels in the same order.
+  Before it, ARM fell back to generic DP (hmmsearch ~25x slower, about one domain in eight a
+  few residues off) and had no nhmmer long-target filter at all.
+- **nhmmer as a library call** (0.9/0.10). `search/nhmmer.rs` used to carry a copy of the
+  crate's `subcmd/nhmmer.rs` long-target driver, built on kernels 0.10 made private. It now
+  calls `NucleotideSearcher` with `WindowLayout::PerSequence`, the layout pyhmmer's
+  `LongTargetsPipeline` uses (each target cut into its own `block_length` windows; C nhmmer
+  with worker threads packs targets into shared blocks instead), and `E`/`incE` set as
+  domainate's Python passes them.
 
-Moving to 0.8 also brought one API change: `builder::build_hmm_from_msa` now returns
-`Result`, failing as C's `hmmbuild` does when E-value calibration cannot fit
-(`tools/hmmer_build.rs` propagates it).
+0.10's API breaks, as they touched the port: `Alphabet::new`, `profile_config`,
+`OProfile::convert`, `Pipeline::run` and `build_single_seq_hmm` return `HmmerResult`
+(surfaced as `io::Error` by `search::hmmer_io_error`, so `hmmsearch_db`, `nhmmer_db`,
+`hmm_compare_scores` and the `seq_compare` scorers now return `io::Result`), and the
+`#[non_exhaustive]` `Sequence`/`Msa` are built with `Sequence::from_digital` and
+`Msa::from_rows`. `from_digital` takes the length from the digitized residues, where our
+struct literals had used the raw text's length.
 
-**Re-pinning once the PR merges:** point the `[patch.crates-io]` entry back at
-`https://github.com/henriksson-lab/hmmer-pure-rs` with `rev` = the merge commit (not
-`main`), swap the fork for the official repo in `deny.toml`'s `allow-git`, `cargo update -p hmmer-pure-rs`, and run the
-gates below.
-
-**Migrating to a released version**, once one is published that includes both fixes
-(0.7.4 was still the latest on crates.io when this was written; check `cargo info
+**Migrating to a released version**, once 0.10 or later is on crates.io (`cargo info
 hmmer-pure-rs`):
 
 1. Delete the `hmmer-pure-rs` entry from `[patch.crates-io]` in `Cargo.toml` and its git
    source from `deny.toml`.
-2. Make the `[workspace.dependencies]` requirement match the release (`"0.8"` now).
+2. Make the `[workspace.dependencies]` requirement match the release, keeping
+   `default-features = false`.
 3. `cargo update -p hmmer-pure-rs`, then build, `cargo test`, a full differential sweep
    (the real gate: no new rows in `known_gaps.tsv`), and the aarch64 check
    (`domainate` under QEMU must match x86 byte for byte).

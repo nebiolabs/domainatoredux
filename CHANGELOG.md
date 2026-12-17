@@ -4,10 +4,21 @@ This project uses its own [SemVer](https://semver.org/) numbering, independent o
 Python `domainator` package. Each entry says which upstream release (and commit) it is at
 parity with. How versions are assigned: `docs/development.md`, "Versioning and releases".
 
-## [Unreleased]
+## [1.0.0-rc.4] - 2026-12-17
+
+Parity: Python domainator 1.0.0-rc.4 @ `3047061`.
 
 ### Fixed
 
+- **A reference FASTA's alphabet is judged the way pyhmmer judges it.** `domainate` and
+  `domain_search` decide whether a FASTA reference is nucleotide or protein with a port
+  of Easel's alphabet guess on its first record, so every file Python accepts is read the
+  way Python reads it. Two cases Easel gets wrong are handled: DNA with more than 2% IUPAC
+  ambiguity codes is still nucleotide, and every later record is checked too, so a record
+  of the other alphabet, or DNA with a stray amino-only letter, is an error naming the
+  record instead of a search that silently finds nothing.
+- **Standard input is read as bytes.** A header byte that is not UTF-8 no longer fails
+  the whole read, and gzip-compressed input on `-` is decompressed, as it is for a file.
 - **`domainate` no longer crashes on some `.cm` searches.** The vendored infernox's
   truncated-hit check read a per-thread copy of the model's emit map that was keyed on
   the state count alone, so a model could pick up the map of an earlier model with the
@@ -75,6 +86,24 @@ parity with. How versions are assigned: `docs/development.md`, "Versioning and r
 
 ### Changed
 
+- **hmmer-pure-rs 0.10.** HMMER searches run on hmmer-pure-rs 0.10.0 from the official
+  repository (a pinned commit, as 0.10 is not on crates.io yet), replacing a commit of
+  0.8 on our fork. It includes the ARM (Apple Silicon) kernels that fork existed for.
+  `domainate`'s nucleotide (nhmmer) searches now go through the crate's own nhmmer
+  search, windowed as pyhmmer windows it, instead of a copy of its driver kept in this
+  port. A malformed model or target is now reported as an error instead of a crash. The
+  parity sweep's search outputs are unchanged.
+- **Sequence tools stream their records.** Inputs are read one record at a time and each
+  record is written as soon as it is made, as upstream's generators do, so a tool's
+  memory no longer grows with its input. Only a tool that needs every record at once (a
+  global sort, padding, one HTML page) holds them all. `--max_records` stops reading as
+  soon as it has enough, and a run that fails partway still leaves no output file.
+  `deduplicate_genbank` clusters in one pass over its input and writes in a second.
+- **`domainate --batch_size` is honored.** It was accepted and ignored, and every target
+  was searched at once. Targets are now searched in batches of that many sequences, as
+  upstream does, so a run with protein references computes each `.cm` (and nucleotide
+  `.hmm`) search's `Z` from its batch's residue count, as upstream does, rather than the
+  whole input's.
 - **`matrix_report` and `build_ssn` are much faster, and `build_ssn` no longer needs
   memory proportional to n².** The network's edges are read straight from the sparse
   matrix and sorted once, on all cores, instead of being collected through a hash map

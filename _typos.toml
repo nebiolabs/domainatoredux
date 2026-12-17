@@ -55,3 +55,5 @@ thi = "thi"
 # Infernal: cmbuild's `--informat` option, and the MATP_ND (pair-emitting) node type.
 informat = "informat"
 nd = "nd"
+# Infernal: a CM file's CLEN header field (consensus length).
+clen = "clen"

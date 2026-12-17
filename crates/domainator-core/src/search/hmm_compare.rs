@@ -343,16 +343,16 @@ pub fn hmm_compare_scores(
     reference: &[Hmm],
     lb: f64,
     progress: &crate::progress::Progress,
-) -> Vec<CmpResult> {
+) -> std::io::Result<Vec<CmpResult>> {
     if query.is_empty() || reference.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let abc = Alphabet::new(query[0].abc_type);
+    let abc = Alphabet::new(query[0].abc_type).map_err(super::hmmer_io_error)?;
     let bg = Bg::new(&abc);
 
     // Each (query, reference) comparison is independent; parallelize over queries
     // (the bg and reference set are shared read-only).
-    query
+    Ok(query
         .par_iter()
         .flat_map_iter(|q| {
             let mut row = Vec::new();
@@ -370,7 +370,7 @@ pub fn hmm_compare_scores(
             progress.inc(1);
             row.into_iter()
         })
-        .collect()
+        .collect())
 }
 
 // --- Alphabet helpers (mirroring domainator.utils) ---------------------------

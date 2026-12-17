@@ -368,13 +368,13 @@ pub fn seq_dist(
                             Progress::new(opts.progress, q_hmms.len(), "hmmer_compare queries");
                         if same {
                             let results =
-                                hmm_compare_scores(&q_hmms, &q_hmms, opts.threshold, &bar);
+                                hmm_compare_scores(&q_hmms, &q_hmms, opts.threshold, &bar)?;
                             let col_index = clone_index(&row_index);
                             (results, row_index, col_index)
                         } else {
                             let (r_hmms, col_index) = load_hmms(ref_path)?;
                             let results =
-                                hmm_compare_scores(&q_hmms, &r_hmms, opts.threshold, &bar);
+                                hmm_compare_scores(&q_hmms, &r_hmms, opts.threshold, &bar)?;
                             (results, row_index, col_index)
                         }
                     } else {
@@ -383,7 +383,7 @@ pub fn seq_dist(
                             let (hmms, col_index) = load_hmms(ref_path)?;
                             let bar = Progress::new(opts.progress, hmms.len(), "hmmsearch queries");
                             let results =
-                                hmmsearch_scores(&input_seqs.records, &hmms, opts.threshold, &bar);
+                                hmmsearch_scores(&input_seqs.records, &hmms, opts.threshold, &bar)?;
                             (results, input_seqs.index, col_index)
                         } else if same {
                             let col_index = clone_index(&input_seqs.index);
@@ -397,7 +397,7 @@ pub fn seq_dist(
                                 &input_seqs.records,
                                 opts.threshold,
                                 &bar,
-                            );
+                            )?;
                             (results, input_seqs.index, col_index)
                         } else {
                             let ref_seqs = load_seqs(ref_path, ref_kind)?;
@@ -411,7 +411,7 @@ pub fn seq_dist(
                                 &ref_seqs.records,
                                 opts.threshold,
                                 &bar,
-                            );
+                            )?;
                             (results, input_seqs.index, ref_seqs.index)
                         }
                     };

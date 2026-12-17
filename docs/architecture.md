@@ -152,14 +152,16 @@ actual on-disk contract and is robust even when the `SYMMETRIC_LABELS` attribute
 
 ## `hmmer-pure-rs` pinned to a commit
 
-`hmmer-pure-rs` is pinned by `rev` to a commit on our fork,
-`seanrjohnson-neb/hmmer-pure-rs`, rather than a published crate. The pinned commit is the
-official repo's `main` (0.8.0, which includes `henriksson-lab/hmmer-pure-rs#2`, the
-single-sequence nucleotide builder the nhmmer FASTA path needs to match pyhmmer) plus a
-change, offered upstream, that runs the crate's SSE kernels on aarch64 through a NEON
-implementation of the SSE2 intrinsics. Without it an Apple Silicon build takes the generic
-DP everywhere: it is far slower, lands some domain envelopes a few residues away from the
-x86 and pyhmmer results, and cannot run nhmmer's long-target filter at all.
+`hmmer-pure-rs` is pinned by `rev` to a commit on the official repo's `main`,
+`henriksson-lab/hmmer-pure-rs` (0.10.0), rather than a published crate: crates.io's newest
+is 0.8.1. It is used with `default-features = false`, leaving out the crate's `hmmer`
+program. The commit includes two changes made for this port: the single-sequence nucleotide
+builder the nhmmer FASTA path needs to match pyhmmer (#2), and the crate's SSE kernels on
+aarch64 through a NEON implementation of the SSE2 intrinsics (#4). Without the latter an
+Apple Silicon build takes the generic DP everywhere: it is far slower, lands some domain
+envelopes a few residues away from the x86 and pyhmmer results, and cannot run nhmmer's
+long-target filter at all. nhmmer searches go through the crate's `NucleotideSearcher`,
+which reads each target in its own windows, as pyhmmer does.
 
-**Don't "clean up" the pin and don't move it to a branch head** — a later commit would
-silently change CI. `UPSTREAM.md` has the re-pin and migration-back steps.
+**Don't move the pin to a branch head** — a later commit would silently change CI.
+`UPSTREAM.md` has the migration to a released version.

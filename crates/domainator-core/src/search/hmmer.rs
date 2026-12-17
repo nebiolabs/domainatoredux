@@ -91,7 +91,8 @@ pub fn load_phmmer_db(file: &str) -> std::io::Result<HmmDb> {
             &bg,
             PHMMER_POPEN,
             PHMMER_PEXTEND,
-        );
+        )
+        .map_err(super::hmmer_io_error)?;
         // build_single_seq_hmm names the profile after the sequence id; carry the
         // FASTA id/description so the output `name`/`description` match Python.
         let (id, desc) = fasta_description(&rec.description);
@@ -160,34 +161,27 @@ pub fn hmmsearch_db(
     min_evalue: f64,
     max_mode: bool,
     parallel_profiles: bool,
-) -> Vec<NamedHit> {
+) -> std::io::Result<Vec<NamedHit>> {
     // Digitize the targets once, not once per profile. Every profile in a database
     // shares one alphabet, so the first one decides it.
     let Some(first) = db.hmms.first() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let abc = Alphabet::new(first.abc_type);
+    let abc = Alphabet::new(first.abc_type).map_err(super::hmmer_io_error)?;
     let targets: Vec<Sequence> = peptides
         .iter()
         .filter(|(_, pep)| !pep.is_empty())
-        .map(|(name, pep)| Sequence {
-            name: name.clone(),
-            acc: String::new(),
-            desc: String::new(),
-            dsq: abc.digitize(pep),
-            n: pep.len(),
-            l: pep.len(),
-            taxid: -1,
-        })
-        .collect();
-    let search_profile = |(hi, hmm): (usize, &Hmm)| {
+        .map(|(name, pep)| Sequence::from_digital(name.clone(), abc.digitize(pep)))
+        .collect::<Result<_, _>>()
+        .map_err(super::hmmer_io_error)?;
+    let search_profile = |(hi, hmm): (usize, &Hmm)| -> std::io::Result<Vec<NamedHit>> {
         let mut out = Vec::new();
-        let abc = Alphabet::new(hmm.abc_type);
+        let abc = Alphabet::new(hmm.abc_type).map_err(super::hmmer_io_error)?;
         let mut bg = Bg::new(&abc);
         bg.set_filter(hmm.m, &hmm.compo);
         let mut gm = Profile::new(hmm.m, &abc);
-        profile_config(hmm, &bg, &mut gm, 400, P7_LOCAL);
-        let mut om = OProfile::convert(&gm);
+        profile_config(hmm, &bg, &mut gm, 400, P7_LOCAL).map_err(super::hmmer_io_error)?;
+        let mut om = OProfile::convert(&gm).map_err(super::hmmer_io_error)?;
         let mut pli = Pipeline::new();
         // `--max_mode` (hmmsearch `--max`): skip the MSV/Viterbi/Fwd heuristic
         // filters for maximum sensitivity.
@@ -197,7 +191,8 @@ pub fn hmmsearch_db(
 
         for sq in &targets {
             bg.set_length(sq.n);
-            pli.run(&mut gm, &mut om, &bg, hmm, sq, &mut th);
+            pli.run(&mut gm, &mut om, &bg, hmm, sq, &mut th)
+                .map_err(super::hmmer_io_error)?;
         }
 
         let desc = hmm.desc.clone().unwrap_or_default();
@@ -250,14 +245,22 @@ pub fn hmmsearch_db(
                 });
             }
         }
-        out
+        Ok(out)
     };
     let per_profile: Vec<Vec<NamedHit>> = if parallel_profiles {
-        db.hmms.par_iter().enumerate().map(search_profile).collect()
+        db.hmms
+            .par_iter()
+            .enumerate()
+            .map(search_profile)
+            .collect::<std::io::Result<_>>()?
     } else {
-        db.hmms.iter().enumerate().map(search_profile).collect()
+        db.hmms
+            .iter()
+            .enumerate()
+            .map(search_profile)
+            .collect::<std::io::Result<_>>()?
     };
-    per_profile.into_iter().flatten().collect()
+    Ok(per_profile.into_iter().flatten().collect())
 }
 
 #[cfg(test)]
@@ -280,9 +283,9 @@ mod tests {
             .take(4)
             .map(|record| (record.id.clone(), record.seq.clone()))
             .collect();
-        let serial = hmmsearch_db(&db, &peptides, 1000.0, 0.001, 0.0, false, false);
+        let serial = hmmsearch_db(&db, &peptides, 1000.0, 0.001, 0.0, false, false).unwrap();
         let parallel = crate::parallel::with_threads(4, || {
-            hmmsearch_db(&db, &peptides, 1000.0, 0.001, 0.0, false, true)
+            hmmsearch_db(&db, &peptides, 1000.0, 0.001, 0.0, false, true).unwrap()
         });
         let signature = |hits: Vec<NamedHit>| {
             hits.into_iter()
@@ -351,7 +354,8 @@ mod tests {
             0.0,
             false,
             false,
-        );
+        )
+        .unwrap();
         let mut found: Vec<_> = hits
             .iter()
             .map(|hit| {

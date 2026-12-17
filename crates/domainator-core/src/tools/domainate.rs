@@ -785,11 +785,17 @@ fn domainate_prepared(
                     )
                 };
                 if opts.parallel_profiles {
-                    refs.protein.par_iter().map(search_db).collect()
+                    refs.protein
+                        .par_iter()
+                        .map(search_db)
+                        .collect::<std::io::Result<_>>()
                 } else {
-                    refs.protein.iter().map(search_db).collect()
+                    refs.protein
+                        .iter()
+                        .map(search_db)
+                        .collect::<std::io::Result<_>>()
                 }
-            });
+            })?;
         for nhs in per_db {
             for nh in nhs {
                 let mut it = nh.target.split(',');
@@ -880,8 +886,8 @@ fn domainate_prepared(
                         .map(|db| {
                             nhmmer_db(db, &targets, opts.evalue, opts.min_evalue, opts.max_mode)
                         })
-                        .collect()
-                });
+                        .collect::<std::io::Result<Vec<_>>>()
+                })?;
             add_contig_hits(per_db);
         }
     }

@@ -164,11 +164,10 @@ published crates. Each change is small and listed in that directory's `PATCHES.m
   does, instead of `cmsearch`'s 100 kb windows. Without it, `.cm` searches of contigs over
   100 kb can report different near-threshold hits.
 
-Not vendored but also patched: [hmmer-pure-rs](https://github.com/henriksson-lab/hmmer-pure-rs)
-is pinned to a commit on [our fork](https://github.com/seanrjohnson-neb/hmmer-pure-rs). The
-commit runs its SIMD search kernels on ARM (Apple Silicon), where the release falls back to
-much slower code that places some domains differently. Each patch is meant to go upstream,
-after which the published crate replaces it; [Upstream sync](UPSTREAM.md) has the details.
+Not vendored, but ahead of its release: [hmmer-pure-rs](https://github.com/henriksson-lab/hmmer-pure-rs)
+is pinned to a commit on its `main` (0.10.0), which is newer than the latest version on
+crates.io. The published crate will replace it once that version is released;
+[Upstream sync](UPSTREAM.md) has the details.
 
 ## Credits
 

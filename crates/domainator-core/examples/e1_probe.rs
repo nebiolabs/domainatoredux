@@ -25,27 +25,20 @@ fn main() {
     );
 
     for hmm in &hmms {
-        let abc = Alphabet::new(hmm.abc_type);
+        let abc = Alphabet::new(hmm.abc_type).expect("alphabet");
         let bg = Bg::new(&abc);
         let mut gm = Profile::new(hmm.m, &abc);
-        profile_config(hmm, &bg, &mut gm, 400, P7_LOCAL);
-        let mut om = OProfile::convert(&gm);
+        profile_config(hmm, &bg, &mut gm, 400, P7_LOCAL).expect("configure profile");
+        let mut om = OProfile::convert(&gm).expect("optimize profile");
         let mut pli = Pipeline::new();
         pli.new_model(&gm);
         let mut th = TopHits::new();
 
         for rec in &records {
-            let dsq = abc.digitize(&rec.seq);
-            let sq = Sequence {
-                name: rec.id.clone(),
-                acc: String::new(),
-                desc: String::new(),
-                dsq,
-                n: rec.seq.len(),
-                l: rec.seq.len(),
-                taxid: -1,
-            };
-            pli.run(&mut gm, &mut om, &bg, hmm, &sq, &mut th);
+            let sq =
+                Sequence::from_digital(rec.id.clone(), abc.digitize(&rec.seq)).expect("sequence");
+            pli.run(&mut gm, &mut om, &bg, hmm, &sq, &mut th)
+                .expect("search");
         }
         th.sort_by_sortkey();
         println!(

@@ -576,25 +576,12 @@ impl Rows {
                 self.seqs[i].len()
             ));
         }
-        Ok(Msa {
-            name: "msa".into(),
-            acc: None,
-            desc: None,
-            author: None,
-            sqname: self.names,
-            sqacc: vec![String::new(); nseq],
-            sqdesc: vec![String::new(); nseq],
-            weights: None,
-            aseq: self.seqs,
-            pp: vec![None; nseq],
-            nseq,
-            alen,
-            rf: self.rf,
-            mm: self.mm,
-            ss_cons: self.ss_cons,
-            sa_cons: None,
-            pp_cons: None,
-        })
+        let mut msa = Msa::from_rows("msa", self.names.into_iter().zip(self.seqs))
+            .map_err(|e| e.to_string())?;
+        msa.rf = self.rf;
+        msa.mm = self.mm;
+        msa.ss_cons = self.ss_cons;
+        Ok(msa)
     }
 }
 

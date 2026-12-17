@@ -12,6 +12,8 @@ use hmmer_pure_rs::sequence::Sequence;
 use hmmer_pure_rs::tophits::P7_IS_REPORTED;
 use hmmer_pure_rs::{Alphabet, Bg, Hmm, OProfile, Pipeline, Profile, TopHits};
 
+use super::hmmer_io_error;
+
 /// One (score, query, subject) comparison, like `seq_dist.CmpResult`.
 pub struct CmpResult {
     pub score: f64,
@@ -31,16 +33,22 @@ fn round2(x: f64) -> f64 {
     (x * 100.0).round_ties_even() / 100.0
 }
 
-fn make_sequence(name: &str, abc: &Alphabet, residues: &[u8]) -> Sequence {
-    Sequence {
-        name: name.to_string(),
-        acc: String::new(),
-        desc: String::new(),
-        dsq: abc.digitize(residues),
-        n: residues.len(),
-        l: residues.len(),
-        taxid: -1,
-    }
+fn make_sequences(seqs: &[(String, Vec<u8>)], abc: &Alphabet) -> std::io::Result<Vec<Sequence>> {
+    seqs.iter()
+        .map(|(name, residues)| Sequence::from_digital(name.clone(), abc.digitize(residues)))
+        .collect::<Result<_, _>>()
+        .map_err(hmmer_io_error)
+}
+
+/// The configured profile and its optimized form, as C's hmmsearch makes them:
+/// the bias filter is set from the model's composition (without it the bias stage
+/// passes every target).
+fn configure(hmm: &Hmm, abc: &Alphabet, bg: &mut Bg) -> std::io::Result<(Profile, OProfile)> {
+    bg.set_filter(hmm.m, &hmm.compo);
+    let mut gm = Profile::new(hmm.m, abc);
+    profile_config(hmm, bg, &mut gm, 400, P7_LOCAL).map_err(hmmer_io_error)?;
+    let om = OProfile::convert(&gm).map_err(hmmer_io_error)?;
+    Ok((gm, om))
 }
 
 /// Run `gm`/`om` (a configured model named `subject`, with background `bg`)
@@ -53,7 +61,7 @@ fn search_model(
     hmm: &Hmm,
     targets: &[Sequence],
     lb: f64,
-) -> Vec<CmpResult> {
+) -> std::io::Result<Vec<CmpResult>> {
     let mut out = Vec::new();
     let mut th = TopHits::new();
     let mut pli = Pipeline::new();
@@ -64,7 +72,8 @@ fn search_model(
         }
         let mut lb_bg = bg.clone();
         lb_bg.set_length(sq.n);
-        pli.run(&mut gm, &mut om, &lb_bg, hmm, sq, &mut th);
+        pli.run(&mut gm, &mut om, &lb_bg, hmm, sq, &mut th)
+            .map_err(hmmer_io_error)?;
     }
 
     let z = targets.len() as f64;
@@ -85,7 +94,7 @@ fn search_model(
             subject: subject.to_string(),
         });
     }
-    out
+    Ok(out)
 }
 
 /// `--algorithm hmmer` with an HMM reference: search each profile against the
@@ -95,32 +104,26 @@ pub fn hmmsearch_scores(
     hmms: &[Hmm],
     lb: f64,
     progress: &Progress,
-) -> Vec<CmpResult> {
+) -> std::io::Result<Vec<CmpResult>> {
     // Each profile is independent: build its own profile/pipeline and search the
     // shared (read-only) input sequences, digitized once. Parallelize over profiles.
     let Some(first) = hmms.first() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let abc = Alphabet::new(first.abc_type);
-    let targets: Vec<Sequence> = input_seqs
-        .iter()
-        .map(|(n, r)| make_sequence(n, &abc, r))
-        .collect();
-    hmms.par_iter()
-        .flat_map_iter(|hmm| {
-            let abc = Alphabet::new(hmm.abc_type);
+    let abc = Alphabet::new(first.abc_type).map_err(hmmer_io_error)?;
+    let targets = make_sequences(input_seqs, &abc)?;
+    let per_profile = hmms
+        .par_iter()
+        .map(|hmm| {
+            let abc = Alphabet::new(hmm.abc_type).map_err(hmmer_io_error)?;
             let mut bg = Bg::new(&abc);
-            // The bias filter is configured from each profile's composition, as C's
-            // hmmsearch does; without it the bias stage passes every target.
-            bg.set_filter(hmm.m, &hmm.compo);
-            let mut gm = Profile::new(hmm.m, &abc);
-            profile_config(hmm, &bg, &mut gm, 400, P7_LOCAL);
-            let om = OProfile::convert(&gm);
-            let hits = search_model(&hmm.name, gm, om, &bg, hmm, &targets, lb);
+            let (gm, om) = configure(hmm, &abc, &mut bg)?;
+            let hits = search_model(&hmm.name, gm, om, &bg, hmm, &targets, lb)?;
             progress.inc(1);
-            hits.into_iter()
+            Ok(hits)
         })
-        .collect()
+        .collect::<std::io::Result<Vec<_>>>()?;
+    Ok(per_profile.into_iter().flatten().collect())
 }
 
 /// `--algorithm hmmer` with a sequence reference (phmmer): build a single-sequence
@@ -131,17 +134,14 @@ pub fn phmmer_scores(
     ref_seqs: &[(String, Vec<u8>)],
     lb: f64,
     progress: &Progress,
-) -> Vec<CmpResult> {
+) -> std::io::Result<Vec<CmpResult>> {
     let abc = Alphabet::amino();
     let bg = Bg::new(&abc);
-    let targets: Vec<Sequence> = input_seqs
-        .iter()
-        .map(|(n, r)| make_sequence(n, &abc, r))
-        .collect();
+    let targets = make_sequences(input_seqs, &abc)?;
 
     // Each reference builds its own single-sequence profile and searches the
     // shared (read-only) targets. Parallelize over references.
-    ref_seqs
+    let per_reference = ref_seqs
         .par_iter()
         .filter(|(_, ref_res)| {
             if ref_res.is_empty() {
@@ -149,7 +149,7 @@ pub fn phmmer_scores(
             }
             !ref_res.is_empty()
         })
-        .flat_map_iter(|(ref_name, ref_res)| {
+        .map(|(ref_name, ref_res)| {
             let dsq = abc.digitize(ref_res);
             let hmm = hmmer_pure_rs::seqmodel::build_single_seq_hmm(
                 ref_name,
@@ -159,15 +159,14 @@ pub fn phmmer_scores(
                 &bg,
                 POPEN,
                 PEXTEND,
-            );
+            )
+            .map_err(hmmer_io_error)?;
             let mut local_bg = bg.clone();
-            local_bg.set_filter(hmm.m, &hmm.compo);
-            let mut gm = Profile::new(hmm.m, &abc);
-            profile_config(&hmm, &local_bg, &mut gm, 400, P7_LOCAL);
-            let om = OProfile::convert(&gm);
-            let hits = search_model(ref_name, gm, om, &local_bg, &hmm, &targets, lb);
+            let (gm, om) = configure(&hmm, &abc, &mut local_bg)?;
+            let hits = search_model(ref_name, gm, om, &local_bg, &hmm, &targets, lb)?;
             progress.inc(1);
-            hits.into_iter()
+            Ok(hits)
         })
-        .collect()
+        .collect::<std::io::Result<Vec<_>>>()?;
+    Ok(per_reference.into_iter().flatten().collect())
 }

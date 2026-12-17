@@ -1223,7 +1223,7 @@ dependencies = [
 
 [[package]]
 name = "domainator-cli"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "anyhow",
  "bgzf",
@@ -1240,7 +1240,7 @@ dependencies = [
 
 [[package]]
 name = "domainator-config"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -1252,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "domainator-core"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "bgzf",
  "domainator-plm",
@@ -1282,7 +1282,7 @@ dependencies = [
 
 [[package]]
 name = "domainator-genbank-summary"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "domainator-core",
  "rfd",
@@ -1293,7 +1293,7 @@ dependencies = [
 
 [[package]]
 name = "domainator-plm"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "candle-core",
  "candle-nn",
@@ -1302,7 +1302,7 @@ dependencies = [
 
 [[package]]
 name = "domainatoredux-gui"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2361,16 +2361,13 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hmmer-pure-rs"
-version = "0.8.0"
-source = "git+https://github.com/seanrjohnson-neb/hmmer-pure-rs?rev=99daaca00025e1ee17331b6b359596a90f1e409d#99daaca00025e1ee17331b6b359596a90f1e409d"
+version = "0.10.0"
+source = "git+https://github.com/henriksson-lab/hmmer-pure-rs?rev=6e157dcc38d059584953b320c88a5ab573ab3ee2#6e157dcc38d059584953b320c88a5ab573ab3ee2"
 dependencies = [
- "anyhow",
- "clap",
  "divsufsort",
  "flate2",
  "memmap2",
  "rayon",
- "socket2 0.5.10",
  "thiserror 2.0.18",
 ]
 
@@ -2460,7 +2457,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.6.4",
+ "socket2",
  "tokio",
  "tower-service",
  "tracing",
@@ -3678,9 +3675,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "piper"
@@ -4436,10 +4433,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash",
  "indexmap 2.14.0",
  "itoa",
  "memchr",
@@ -4603,16 +4601,6 @@ name = "smallvec"
 version = "1.15.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
-
-[[package]]
-name = "socket2"
-version = "0.5.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e22376abed350d73dd1cd119b57ffccad95b4e585a7cda43e286245ce23c0678"
-dependencies = [
- "libc",
- "windows-sys 0.52.0",
-]
 
 [[package]]
 name = "socket2"
@@ -5333,7 +5321,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
- "socket2 0.6.4",
+ "socket2",
  "windows-sys 0.61.2",
 ]
 

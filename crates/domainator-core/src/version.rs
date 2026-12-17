@@ -12,12 +12,12 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 // handed to clap, which wants a `&'static str`.
 macro_rules! upstream_version {
     () => {
-        "1.0.0-rc.3"
+        "1.0.0-rc.4"
     };
 }
 macro_rules! upstream_commit {
     () => {
-        "3f2dc42"
+        "3047061"
     };
 }
 

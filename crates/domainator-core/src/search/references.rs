@@ -347,7 +347,13 @@ fn load_nucl_fasta(file: &str) -> std::io::Result<NuclDb> {
             &bg,
             NUCL_POPEN,
             NUCL_PEXTEND,
-        );
+        )
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("nucleotide reference '{file}', record '{id}': {e}"),
+            )
+        })?;
         hmm.desc = desc;
         hmms.push(hmm);
     }

@@ -147,7 +147,7 @@ pub fn write_hmm<W: Write>(w: &mut W, hmm: &Hmm) -> io::Result<()> {
 
     // Alphabet header: symbols sit in the same nine-column grid as the values,
     // and the line keeps its three trailing spaces.
-    let abc = Alphabet::new(hmm.abc_type);
+    let abc = Alphabet::new(hmm.abc_type).map_err(super::hmmer_io_error)?;
     write!(w, "HMM     ")?;
     for sym in abc.sym.iter().take(k) {
         write!(w, "     {}   ", *sym as char)?;

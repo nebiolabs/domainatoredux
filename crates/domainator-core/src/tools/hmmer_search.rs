@@ -114,7 +114,7 @@ impl<'a> HmmerSearcher<'a> {
             file,
             "hmmer_search",
         )?;
-        let bg = Bg::new(&Alphabet::new(alphabet));
+        let bg = Bg::new(&Alphabet::new(alphabet).map_err(|e| e.to_string())?);
         let (references, min_score) = (&self.references, self.min_score);
         let best: Vec<Option<f64>> = crate::parallel::with_threads(self.opts.cpu, || {
             profiles
