@@ -300,11 +300,14 @@ Key cross-cutting invariants (these gate parity — grep the modules for details
 
 Matrix HDF5 I/O uses the published `hdf5-pure` (0.48), which `crates/domainator-core/src/matrix/hdf5_io.rs` alone calls. Up to 0.20 it was vendored with three local patches, all since fixed upstream: variable-length UTF-8 string attributes (`AttrValue::VarLenString`, so h5py reads `ARRAY_TYPE`/`DATA_TYPE`/`MATRIX_FILE_VERSION` back as `str`, not `bytes`), enum attributes decoded instead of dropped (h5py's numpy-bool `SYMMETRIC_LABELS`), and variable-length string datasets split across global heap collections (the 0.20 writer wrapped the 2-byte object index past 65,535 labels, making the file unreadable to everything; `more_labels_than_one_global_heap_collection_holds_round_trip` is the guard). Read string attributes through `AttrValue::as_str`, which spans every string variant, rather than matching variants. Matrix `SYMMETRIC_LABELS` is written as an int (h5py reads it truthily); on read, symmetry is determined by `COL_LABELS` presence (the on-disk contract), independent of that attr.
 
-### `hmmer-pure-rs` pinned to an upstream commit (temporary, pending a crates.io release)
+### `hmmer-pure-rs` pinned to a fork commit (temporary, pending a merge and a crates.io release)
 
-`hmmer-pure-rs` is pinned by `rev` to commit `6e157dc` on the **official repo's `main`**,
-`henriksson-lab/hmmer-pure-rs` (0.10.0, a `[patch.crates-io]` entry; `deny.toml` allows that
-git source), with `default-features = false` so its `hmmer` CLI (clap, socket2) stays out.
+`hmmer-pure-rs` is pinned by `rev` to commit `a6c36d6` on **our fork**,
+`seanrjohnson-neb/hmmer-pure-rs` (branch `nhmmer-edge-hits`; a `[patch.crates-io]` entry;
+`deny.toml` allows that git source): the official repo's 0.10.0 `main` (`6e157dc`) plus one
+fix not yet offered upstream, nhmmer searching SSV windows shorter than the model (C has no
+such gate; without it a hit cut short by either end of a target is lost). It is used with
+`default-features = false` so its `hmmer` CLI (clap, socket2) stays out.
 crates.io stops at 0.8.1. The pin includes our two upstreamed changes: #2, the
 single-sequence nucleotide builder the nhmmer FASTA path needs, and #4, the SSE kernels on
 **aarch64** through a NEON implementation of the SSE2 intrinsics (`hmmer_pure_rs::simd::sse`;

@@ -7,8 +7,16 @@ file records how far the port is caught up and how to advance it.
 
 ## Upstream pin
 
-- **Caught up to:** `3047061` — *v.1.0.0-rc.4* (2026-12-17; upstream `__version__`
-  1.0.0-rc.4, tag `v1.0.0-rc.4`, on `main`).
+- **Caught up to:** `5743bce` — *ignore duplicate nhmmer hits* (2026-12-17; upstream
+  `__version__` still 1.0.0-rc.4, on `main` after tag `v1.0.0-rc.4`).
+- **`3047061..5743bce`**, nothing to port. `5743bce` makes `domainate`/`domain_search`
+  skip the nhmmer hits pyhmmer flags as duplicates, as they already skipped Infernal's: on
+  a target longer than one nhmmer window (262,144 residues), a hit across a window
+  boundary was also annotated cut short at the boundary. The port never reported
+  duplicates; the `extra:nhmmer_long_target` and
+  `extra:test_domainator_nhmmer_skips_duplicate_hits` sweep rows cover it (the new upstream
+  test builds its inputs at test time, so the harvester cannot replay it). `42d1a74`
+  edits only upstream's changelog.
 - **`e9ad233..3047061`** (release candidate 4), nothing to port: the release commit sets
   `__version__` (`UPSTREAM_VERSION`, and so the regenerated viewer shell's
   `domainatorVersion` and the manifest's `domainator_version`) and dates the changelog.
@@ -439,10 +447,13 @@ neighbor), and the port follows (`neighborhood::cds_range_members`);
 
 ## Pinned dependency: `hmmer-pure-rs`
 
-**`Cargo.toml` pins `hmmer-pure-rs` to a commit on the official repo's `main`,
+**`Cargo.toml` pins `hmmer-pure-rs` to a commit on our fork,
+[`seanrjohnson-neb/hmmer-pure-rs@a6c36d6`](https://github.com/seanrjohnson-neb/hmmer-pure-rs/commit/a6c36d66e9ce99c473fe2da3f8b52a96ccd3c534)
+(branch `nhmmer-edge-hits`), not a published crates.io release** (0.8.1 was the newest
+there on 2026-12-17). It is the official repo's `main` at
 [`henriksson-lab/hmmer-pure-rs@6e157dc`](https://github.com/henriksson-lab/hmmer-pure-rs/commit/6e157dcc38d059584953b320c88a5ab573ab3ee2)
-(2026-11-29, version 0.10.0), not a published crates.io release** (0.8.1 was the newest
-there on 2026-12-17). `deny.toml` allows the repo as a git source. It is used with
+(2026-11-29, version 0.10.0) plus one commit not yet offered upstream (see "nhmmer windows
+shorter than the model" below). `deny.toml` allows the fork as a git source. It is used with
 `default-features = false`: 0.10 put its `hmmer` program behind a default `cli` feature,
 which would otherwise bring clap and socket2 in.
 
@@ -465,6 +476,15 @@ What the pin carries that we depend on:
   `LongTargetsPipeline` uses (each target cut into its own `block_length` windows; C nhmmer
   with worker threads packs targets into shared blocks instead), and `E`/`incE` set as
   domainate's Python passes them.
+- **nhmmer windows shorter than the model** (our fork, `a6c36d6`; no upstream pull request
+  yet). The crate's long-target pipeline skipped every SSV window shorter than M; C
+  `p7_Pipeline_LongTarget` has no such gate. A local hit running into either end of a target
+  has its window clipped at that end, so it was lost: on a 300 bp query spanning a tandem
+  repeat's junction, the hits at the contig's start and end. With the fix the crate matches
+  C nhmmer 3.4's tblout row for row on 60 random queries, many crossing record ends; the
+  guards are the crate's `hits_cut_by_either_end_of_the_target_are_reported` and our
+  `extra:nhmmer_long_target` sweep rows. Once it is merged upstream, pin the official repo
+  again (and its git source in `deny.toml`).
 
 0.10's API breaks, as they touched the port: `Alphabet::new`, `profile_config`,
 `OProfile::convert`, `Pipeline::run` and `build_single_seq_hmm` return `HmmerResult`
@@ -474,8 +494,8 @@ What the pin carries that we depend on:
 `Msa::from_rows`. `from_digital` takes the length from the digitized residues, where our
 struct literals had used the raw text's length.
 
-**Migrating to a released version**, once 0.10 or later is on crates.io (`cargo info
-hmmer-pure-rs`):
+**Migrating to a released version**, once a release that includes the short-window fix
+above is on crates.io (`cargo info hmmer-pure-rs`):
 
 1. Delete the `hmmer-pure-rs` entry from `[patch.crates-io]` in `Cargo.toml` and its git
    source from `deny.toml`.

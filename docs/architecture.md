@@ -152,9 +152,11 @@ actual on-disk contract and is robust even when the `SYMMETRIC_LABELS` attribute
 
 ## `hmmer-pure-rs` pinned to a commit
 
-`hmmer-pure-rs` is pinned by `rev` to a commit on the official repo's `main`,
-`henriksson-lab/hmmer-pure-rs` (0.10.0), rather than a published crate: crates.io's newest
-is 0.8.1. It is used with `default-features = false`, leaving out the crate's `hmmer`
+`hmmer-pure-rs` is pinned by `rev` to a commit on our fork,
+`seanrjohnson-neb/hmmer-pure-rs`: the official repo's 0.10.0 `main` plus a fix not yet
+merged there (nhmmer searches windows shorter than the model, so a hit cut short by either
+end of a target is found, as in C). It is not a published crate: crates.io's newest is
+0.8.1. It is used with `default-features = false`, leaving out the crate's `hmmer`
 program. The commit includes two changes made for this port: the single-sequence nucleotide
 builder the nhmmer FASTA path needs to match pyhmmer (#2), and the crate's SSE kernels on
 aarch64 through a NEON implementation of the SSE2 intrinsics (#4). Without the latter an

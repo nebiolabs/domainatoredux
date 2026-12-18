@@ -2362,7 +2362,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 [[package]]
 name = "hmmer-pure-rs"
 version = "0.10.0"
-source = "git+https://github.com/henriksson-lab/hmmer-pure-rs?rev=6e157dcc38d059584953b320c88a5ab573ab3ee2#6e157dcc38d059584953b320c88a5ab573ab3ee2"
+source = "git+https://github.com/seanrjohnson-neb/hmmer-pure-rs?rev=a6c36d66e9ce99c473fe2da3f8b52a96ccd3c534#a6c36d66e9ce99c473fe2da3f8b52a96ccd3c534"
 dependencies = [
  "divsufsort",
  "flate2",

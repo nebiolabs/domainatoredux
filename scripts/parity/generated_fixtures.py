@@ -81,6 +81,7 @@ def generate(data_dir, test_dir, out_dir):
     _split_by_cluster_fixtures(data, out)
     _foldseek_fixtures(data, out)
     _batch_fixtures(data, out)
+    _nhmmer_long_target_fixtures(data, out)
 
     # test_find_features.py's test_motif_integration writes this protein to a
     # temporary file.
@@ -96,6 +97,48 @@ def _batch_fixtures(data, out):
 
     record = next(SeqIO.parse(str(data / "pDONR201.fasta"), "fasta"))
     (out / "pdonr_fragment.fna").write_text(f">pdonr_fragment\n{record.seq[1000:1300]}\n")
+
+
+def _nhmmer_long_target_fixtures(data, out):
+    """Nucleotide targets longer than one nhmmer window (262,144 residues), which no
+    upstream fixture is. `nhmmer_long.fna` is three copies of pANT_R100 (416,943
+    residues) plus a 4 kb second record; the queries are 250-300 bp stretches of it with
+    point mutations: q1 on the plus strand, q2 reverse-complemented, q3 across the
+    junction between copies (so it also hits, cut short, at both ends of the target),
+    and q4 across the first window boundary. `nhmmer_long_circular.gb` is the long
+    record marked circular, which domainate extends past the origin. `nhmmer_boundary*`
+    is test_domainator_nhmmer_skips_duplicate_hits: two copies, queried with the 300 bp
+    that cross the boundary."""
+    import random
+    from Bio import SeqIO
+    from Bio.Seq import Seq
+    from Bio.SeqRecord import SeqRecord
+
+    s = str(next(SeqIO.parse(str(data / "pANT_R100.fa"), "fasta")).seq).upper()
+    length = len(s)
+    window = 262144
+    rng = random.Random(7)
+
+    def mutate(seq, n):
+        seq = list(seq)
+        for i in rng.sample(range(len(seq)), n):
+            seq[i] = rng.choice([b for b in "ACGT" if b != seq[i]])
+        return "".join(seq)
+
+    queries = [("q1", mutate(s[1000:1250], 15)),
+               ("q2", str(Seq(mutate(s[50000:50300], 20)).reverse_complement())),
+               ("q3", mutate(s[length - 200:] + s[:100], 10)),
+               ("q4", mutate(s[window - 144 - length:window + 156 - length], 12))]
+    (out / "nhmmer_long_queries.fna").write_text("".join(f">{n}\n{q}\n" for n, q in queries))
+    (out / "nhmmer_long.fna").write_text(f">long\n{s * 3}\n>short\n{s[20000:24000]}\n")
+    circular = SeqRecord(Seq(s * 3), id="long", name="long", description="pANT_R100 x3")
+    circular.annotations["molecule_type"] = "DNA"
+    circular.annotations["topology"] = "circular"
+    SeqIO.write([circular], str(out / "nhmmer_long_circular.gb"), "genbank")
+
+    target = s * 2
+    (out / "nhmmer_boundary.fna").write_text(f">target\n{target}\n")
+    (out / "nhmmer_boundary_query.fna").write_text(f">query\n{target[window - 144:window + 156]}\n")
 
 
 def _foldseek_fixtures(data, out):

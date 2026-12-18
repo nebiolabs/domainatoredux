@@ -4,6 +4,27 @@ This project uses its own [SemVer](https://semver.org/) numbering, independent o
 Python `domainator` package. Each entry says which upstream release (and commit) it is at
 parity with. How versions are assigned: `docs/development.md`, "Versioning and releases".
 
+## [Unreleased]
+
+Parity: Python domainator 1.0.0-rc.4 @ `5743bce`.
+
+### Fixed
+
+- **nhmmer reports hits cut short by either end of a target.** A nucleotide reference
+  whose match runs off the start or end of a contig (a query spanning the junction of a
+  tandem repeat, or a contig that starts inside a gene) found nothing there. The SSV
+  window around such a hit is clipped at the contig's end, so it is shorter than the
+  model, and hmmer-pure-rs dropped every window shorter than the model; C nhmmer and
+  pyhmmer have no such gate. Fixed in hmmer-pure-rs, so `domainate`/`domain_search`
+  now find these hits, with Python's scores and E-values. This affected contigs of any
+  length.
+- **Parity on targets longer than one nhmmer window (262,144 residues).** A hit across
+  the boundary between two windows is found whole in one window and cut at the boundary
+  in the other, and pyhmmer keeps the cut copy in its results, flagged as a duplicate.
+  Python domainator annotated that copy as a second, truncated hit; the port never did.
+  Fixed upstream (`5743bce`), so both now report what C nhmmer reports. Guarded by new parity rows
+  (`extra:nhmmer_long_target`) on a 416,943-residue target.
+
 ## [1.0.0-rc.4] - 2026-12-17
 
 Parity: Python domainator 1.0.0-rc.4 @ `3047061`.

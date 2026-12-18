@@ -54,7 +54,8 @@ wildcards = "allow"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# The one git dependency: hmmer-pure-rs pinned by `rev` (see Cargo.toml) to the
-# official repo's `main` until 0.10 is on crates.io; drop it then. Any other git
-# source must be added here on purpose.
-allow-git = ["https://github.com/henriksson-lab/hmmer-pure-rs"]
+# The one git dependency: hmmer-pure-rs pinned by `rev` (see Cargo.toml) to a commit
+# on our fork, the official repo's 0.10.0 `main` plus a fix not yet merged there.
+# Back to the official repo once it is merged, and gone once a release is on
+# crates.io. Any other git source must be added here on purpose.
+allow-git = ["https://github.com/seanrjohnson-neb/hmmer-pure-rs"]

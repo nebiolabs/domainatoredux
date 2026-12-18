@@ -254,3 +254,9 @@ find_features	extra:find_features_tmbed#1	extra_invocations.tsv	-i	@DATA@/tmbed/
 # --batch_size; the port once searched every record at once and differed here.
 domainate	extra:domainate_batch_size#0	extra_invocations.tsv	-i	@DATA@/pDONR201_multi_genemark.gb	-r	@DATA@/pdonr_hmms_1.hmm	@GEN@/pdonr_fragment.fna	-o	@TMP@/out.gb	--batch_size	2
 domainate	extra:domainate_batch_size#1	extra_invocations.tsv	-i	@DATA@/pDONR201_multi_genemark.gb	-r	@DATA@/pdonr_hmms_1.hmm	@GEN@/pdonr_fragment.fna	-o	@TMP@/out.gb
+domainate	extra:nhmmer_long_target#0	extra_invocations.tsv	--input	@GEN@/nhmmer_long.fna	--alphabet	nucleotide	-r	@GEN@/nhmmer_long_queries.fna	-o	@TMP@/out.gb
+domainate	extra:nhmmer_long_target#1	extra_invocations.tsv	--input	@GEN@/nhmmer_long.fna	--alphabet	nucleotide	-r	@GEN@/nhmmer_long_queries.fna	-o	@TMP@/out.gb	--max_mode
+domainate	extra:nhmmer_long_target#2	extra_invocations.tsv	--input	@GEN@/nhmmer_long_circular.gb	-r	@GEN@/nhmmer_long_queries.fna	-o	@TMP@/out.gb
+domain_search	extra:nhmmer_long_target#0	extra_invocations.tsv	-i	@GEN@/nhmmer_long.fna	--alphabet	nucleotide	-r	@GEN@/nhmmer_long_queries.fna	-o	@TMP@/out.gb
+domain_search	extra:nhmmer_long_target#1	extra_invocations.tsv	-i	@GEN@/nhmmer_long.fna	--alphabet	nucleotide	-r	@GEN@/nhmmer_long_queries.fna	-o	@TMP@/out.gb	--whole_contig
+domainate	extra:test_domainator_nhmmer_skips_duplicate_hits#0	extra_invocations.tsv	--input	@GEN@/nhmmer_boundary.fna	--alphabet	nucleotide	-r	@GEN@/nhmmer_boundary_query.fna	--genbank_out	@TMP@/out.gb
