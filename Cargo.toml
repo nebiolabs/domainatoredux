@@ -105,4 +105,4 @@ infernox = { path = "vendor/infernox" }
 #
 # Pinned to a commit, not a branch, so nothing moves under CI. Swap for a plain version
 # requirement once 0.10 is published -- see UPSTREAM.md, "Pinned dependency".
-hmmer-pure-rs = { git = "https://github.com/seanrjohnson-neb/hmmer-pure-rs", rev = "a6c36d66e9ce99c473fe2da3f8b52a96ccd3c534" }
+hmmer-pure-rs = { git = "https://github.com/seanrjohnson-neb/hmmer-pure-rs", rev = "771361f5896b9c376211acc306863546122a963f" }

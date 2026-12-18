@@ -448,11 +448,11 @@ neighbor), and the port follows (`neighborhood::cds_range_members`);
 ## Pinned dependency: `hmmer-pure-rs`
 
 **`Cargo.toml` pins `hmmer-pure-rs` to a commit on our fork,
-[`seanrjohnson-neb/hmmer-pure-rs@a6c36d6`](https://github.com/seanrjohnson-neb/hmmer-pure-rs/commit/a6c36d66e9ce99c473fe2da3f8b52a96ccd3c534)
+[`seanrjohnson-neb/hmmer-pure-rs@771361f`](https://github.com/seanrjohnson-neb/hmmer-pure-rs/commit/771361f5896b9c376211acc306863546122a963f)
 (branch `nhmmer-edge-hits`), not a published crates.io release** (0.8.1 was the newest
 there on 2026-12-17). It is the official repo's `main` at
 [`henriksson-lab/hmmer-pure-rs@6e157dc`](https://github.com/henriksson-lab/hmmer-pure-rs/commit/6e157dcc38d059584953b320c88a5ab573ab3ee2)
-(2026-11-29, version 0.10.0) plus one commit not yet offered upstream (see "nhmmer windows
+(2026-11-29, version 0.10.0) plus a fix and its tests, not yet offered upstream (see "nhmmer windows
 shorter than the model" below). `deny.toml` allows the fork as a git source. It is used with
 `default-features = false`: 0.10 put its `hmmer` program behind a default `cli` feature,
 which would otherwise bring clap and socket2 in.
@@ -476,14 +476,17 @@ What the pin carries that we depend on:
   `LongTargetsPipeline` uses (each target cut into its own `block_length` windows; C nhmmer
   with worker threads packs targets into shared blocks instead), and `E`/`incE` set as
   domainate's Python passes them.
-- **nhmmer windows shorter than the model** (our fork, `a6c36d6`; no upstream pull request
-  yet). The crate's long-target pipeline skipped every SSV window shorter than M; C
+- **nhmmer windows shorter than the model** (our fork: the fix is `a6c36d6`, more tests
+  `771361f`; no upstream pull request yet). The crate's long-target pipeline skipped every SSV window shorter than M; C
   `p7_Pipeline_LongTarget` has no such gate. A local hit running into either end of a target
   has its window clipped at that end, so it was lost: on a 300 bp query spanning a tandem
   repeat's junction, the hits at the contig's start and end. With the fix the crate matches
-  C nhmmer 3.4's tblout row for row on 60 random queries, many crossing record ends; the
-  guards are the crate's `hits_cut_by_either_end_of_the_target_are_reported` and our
-  `extra:nhmmer_long_target` sweep rows. Once it is merged upstream, pin the official repo
+  C nhmmer 3.4's tblout row for row on 60 random queries, many crossing record ends, and on
+  targets shorter than the model and FM-index databases as well. The guards are the crate's
+  `tests/nucleotide_api.rs` (hits at either end of a target, targets of 1-299 residues, the
+  FM-index path) and our `extra:nhmmer_long_target` sweep rows. A separate, older FM-index
+  issue is not fixed: a minus-strand hit reaching the end of a target gets an envelope one
+  residue short of C's. The port never searches FM-index databases. Once it is merged upstream, pin the official repo
   again (and its git source in `deny.toml`).
 
 0.10's API breaks, as they touched the port: `Alphabet::new`, `profile_config`,

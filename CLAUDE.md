@@ -302,11 +302,11 @@ Matrix HDF5 I/O uses the published `hdf5-pure` (0.48), which `crates/domainator-
 
 ### `hmmer-pure-rs` pinned to a fork commit (temporary, pending a merge and a crates.io release)
 
-`hmmer-pure-rs` is pinned by `rev` to commit `a6c36d6` on **our fork**,
+`hmmer-pure-rs` is pinned by `rev` to commit `771361f` on **our fork**,
 `seanrjohnson-neb/hmmer-pure-rs` (branch `nhmmer-edge-hits`; a `[patch.crates-io]` entry;
 `deny.toml` allows that git source): the official repo's 0.10.0 `main` (`6e157dc`) plus one
 fix not yet offered upstream, nhmmer searching SSV windows shorter than the model (C has no
-such gate; without it a hit cut short by either end of a target is lost). It is used with
+such gate; without it a hit cut short by either end of a target is lost), and its tests. It is used with
 `default-features = false` so its `hmmer` CLI (clap, socket2) stays out.
 crates.io stops at 0.8.1. The pin includes our two upstreamed changes: #2, the
 single-sequence nucleotide builder the nhmmer FASTA path needs, and #4, the SSE kernels on
